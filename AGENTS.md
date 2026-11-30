@@ -129,6 +129,30 @@ When creating _any_ validation tests or one-off logic scripts, default to `scrip
   `check:tracked-artifacts` gate (pre-commit + CI) fails on ANY tracked root path starting with
   `_`, present or future. See Hard Rule #23 for the `_tasks` specifics.
 
+### Temporary files and disk space
+
+- **Plan cleanup before creating anything.** Put disposable source copies, installed
+  dependencies, test fixtures, build outputs, and release scratch files under a unique directory
+  owned by the task. Record its exact path and register cleanup immediately (an `EXIT` trap in
+  shell or `finally` in code). Check free space on the filesystems that will hold the scratch
+  data and Docker storage before large jobs. Do not start or retry if they lack room for the
+  expected peak; stop your own job if it threatens to fill the filesystem.
+- **Clean up on success, failure, and cancellation.** Stop or wait for your child processes
+  before removing their scratch files. Keep only requested deliverables and the minimal evidence
+  needed for diagnosis (such as logs, patches, or release metadata); do not keep a whole source
+  copy or dependency tree by default. If a full copy must be retained, get operator approval and
+  record its path, size, reason, and removal deadline. If interrupted before cleanup can run,
+  report the remaining path instead of silently leaving it behind.
+- **Delete only exact paths owned by the task.** Never sweep `/tmp` by prefix, wildcard, or age.
+  A matching name or no open files does not prove a directory is yours or safe to remove. Do not
+  touch another session's files, existing worktrees, `_tasks/`, databases, Docker volumes, or
+  retained release images. Shared Docker build cache is separate: check for active builds and
+  obtain explicit operator approval before pruning it; never use a broad Docker system prune
+  for task cleanup.
+- **Cleanup is part of completion.** Before reporting done, verify that the task's disposable
+  paths are gone, recheck free space after large jobs, and report anything still retained or
+  blocked. Apply the same rule to delegated tasks.
+
 ---
 
 ## Key Conventions
@@ -438,6 +462,9 @@ is a short form, its complete binding text, rationale and incident history are i
     (e) se `_tasks` aparecer como symlink quebrado, NÃO commitar nada — restaurar do remote e
     avisar o operador. O gate `check:tracked-artifacts` (pre-commit + CI) bloqueia `_tasks`
     rastreado em qualquer forma. Texto completo: `docs/ops/HARD_RULES_DETAIL.md` → Rule 23.
+24. **Temporary files are the creating task's responsibility.** Every build, release, test,
+    and validation task MUST follow [Temporary files and disk space](#temporary-files-and-disk-space).
+    A successful build or test does not complete the task until cleanup is verified.
 
 ---
 
