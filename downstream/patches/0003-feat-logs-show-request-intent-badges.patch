@@ -41,10 +41,18 @@ index 3d4d5f8a69..c66925f407 100644
      httpAttempts: providerRequestCapture.httpAttempts,
      correlationId,
 diff --git a/open-sse/handlers/chatCore/attemptLogging.ts b/open-sse/handlers/chatCore/attemptLogging.ts
-index c8ac0303c8..130afaeb69 100644
+index c8ac0303c8..613136769d 100644
 --- a/open-sse/handlers/chatCore/attemptLogging.ts
 +++ b/open-sse/handlers/chatCore/attemptLogging.ts
-@@ -314,6 +314,8 @@ export type PersistAttemptLogsContext = {
+@@ -258,6 +258,7 @@ export function extractResponsesId(sourceFormat: unknown, clientResponse: unknow
+ 
+ export type PersistAttemptLogsArgs = {
+   upstreamHttpSelection?: HttpAttemptSelection | null;
++  clientTransport?: "SSE";
+   status: number;
+   tokens?: unknown;
+   usageEstimated?: boolean | null;
+@@ -314,6 +315,8 @@ export type PersistAttemptLogsContext = {
    apiKeyInfo: { id?: string | null; name?: string | null } | null | undefined;
    noLogEnabled: unknown;
    correlationId?: string | null;
@@ -53,7 +61,7 @@ index c8ac0303c8..130afaeb69 100644
    modelPinned?: boolean;
    /** #8249: caller-supplied X-OmniRoute-Session-Id header, only set when the header was
     * explicitly present (never synthesized from skillRequestId) — persisted as call_logs.session_tag
-@@ -653,6 +655,7 @@ export function persistAttemptLogs(args: PersistAttemptLogsArgs, ctx: PersistAtt
+@@ -653,14 +656,17 @@ export function persistAttemptLogs(args: PersistAttemptLogsArgs, ctx: PersistAtt
    // (rejected before egress) — mirrors the addedWait late-read above.
    const upstreamDispatchedAt = readUpstreamDispatchedAt();
    saveCallLog({
@@ -61,7 +69,9 @@ index c8ac0303c8..130afaeb69 100644
      upstreamHttp: upstreamHttp?.total ? upstreamHttp : null,
      pendingRequestId: ctx.pendingRequestId,
      pendingRequestGeneration: ctx.pendingRequestGeneration,
-@@ -661,6 +664,7 @@ export function persistAttemptLogs(args: PersistAttemptLogsArgs, ctx: PersistAtt
+     method: "POST",
++    clientTransport: args.clientTransport,
+     path: clientRawRequest?.endpoint || "/v1/chat/completions",
      status,
      model,
      requestedModel,
@@ -69,6 +79,38 @@ index c8ac0303c8..130afaeb69 100644
      provider,
      connectionId: finalConnectionId || undefined,
      duration: Date.now() - startTime,
+diff --git a/open-sse/handlers/chatCore/semanticCache.ts b/open-sse/handlers/chatCore/semanticCache.ts
+index 45a6f39781..017550e432 100644
+--- a/open-sse/handlers/chatCore/semanticCache.ts
++++ b/open-sse/handlers/chatCore/semanticCache.ts
+@@ -116,7 +116,14 @@ export async function checkSemanticCache({
+             serviceTier: effectiveServiceTier,
+           })
+         : 0;
++      const cachedSse = stream
++        ? managerResult.entry
++          ? manager.synthesizeSseFromEntry(managerResult.entry)
++          : synthesizeOpenAiSseFromJson(JSON.stringify(cached))
++        : "";
++
+       persistAttemptLogs({
++        clientTransport: cachedSse ? "SSE" : undefined,
+         status: 200,
+         tokens: cached?.usage,
+         responseBody: cached,
+@@ -137,12 +144,6 @@ export async function checkSemanticCache({
+         clientResponse: cached,
+       });
+ 
+-      const cachedSse = stream
+-        ? managerResult.entry
+-          ? manager.synthesizeSseFromEntry(managerResult.entry)
+-          : synthesizeOpenAiSseFromJson(JSON.stringify(cached))
+-        : "";
+-
+       const tokensSaved = managerResult.entry
+         ? (managerResult.tokensSaved ?? 0)
+         : cachedUsage
 diff --git a/open-sse/handlers/chatCore/serviceTier.ts b/open-sse/handlers/chatCore/serviceTier.ts
 index e79fb4a8bf..fae04a5983 100644
 --- a/open-sse/handlers/chatCore/serviceTier.ts
@@ -91,6 +133,48 @@ index e79fb4a8bf..fae04a5983 100644
  /**
   * Resolve the effective service tier for the *outbound* request. Non-Codex providers are always
   * "standard". For Codex, a valid client `service_tier` wins; otherwise the per-connection request
+diff --git a/open-sse/handlers/chatCore/streamingTail.ts b/open-sse/handlers/chatCore/streamingTail.ts
+index 6489b24408..1c3b3fc4f3 100644
+--- a/open-sse/handlers/chatCore/streamingTail.ts
++++ b/open-sse/handlers/chatCore/streamingTail.ts
+@@ -556,6 +556,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
+ 
+     persistAttemptLogs({
+       upstreamHttpSelection,
++      clientTransport: "SSE",
+       status: normalizedStreamStatus,
+       error: streamError || undefined,
+       // A stream that ended early (499 / mid-stream failure) has no `usage`, but its call log
+diff --git a/open-sse/handlers/cursorCliProxy.ts b/open-sse/handlers/cursorCliProxy.ts
+index dbf742f8f6..8d4526eb11 100644
+--- a/open-sse/handlers/cursorCliProxy.ts
++++ b/open-sse/handlers/cursorCliProxy.ts
+@@ -306,6 +306,7 @@ function buildDownstreamHeaders(upstream: Response): Headers {
+ 
+ type CallLogInput = {
+   method: string;
++  clientTransport?: "SSE";
+   path: string;
+   status: number;
+   startedAt: number;
+@@ -318,6 +319,7 @@ function recordCall(deps: CursorCliProxyDeps, input: CallLogInput): void {
+   void deps
+     .saveCallLog({
+       method: input.method,
++      clientTransport: input.clientTransport,
+       path: `${CURSOR_CLI_PROXY_PREFIX}${input.path}`,
+       status: input.status,
+       model: "-",
+@@ -503,6 +505,9 @@ async function handleForward(
+     recordCall(deps, logInput);
+     return new Response(null, { status: upstream.status, headers });
+   }
++  if (headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() === "text/event-stream") {
++    logInput.clientTransport = "SSE";
++  }
+   const body = streamWithCompletionLog(upstream.body, (error) =>
+     recordCall(deps, { ...logInput, error: error ?? null })
+   );
 diff --git a/open-sse/utils/providerRequestLogging.ts b/open-sse/utils/providerRequestLogging.ts
 index 6380fad6bd..97dbba6f85 100644
 --- a/open-sse/utils/providerRequestLogging.ts
@@ -175,6 +259,126 @@ index 4caf46f2f6..16a240c592 100644
    }
    for (const d of duplicates) {
      problems.push(`  ✗ prefixo de versão duplicado ${d.version}: [${d.names.join(", ")}]`);
+diff --git a/scripts/dev/responses-ws-proxy.mjs b/scripts/dev/responses-ws-proxy.mjs
+index 7222076b86..75af825999 100644
+--- a/scripts/dev/responses-ws-proxy.mjs
++++ b/scripts/dev/responses-ws-proxy.mjs
+@@ -523,6 +523,7 @@ class ResponsesWsSession {
+     this.firstResponseBody = null;
+     this.currentRequestBody = null;
+     this.preparedContext = null;
++    this.upstreamRequestIntent = null;
+     this.leaseId = null;
+     this.leaseReleased = false;
+     this.leaseReleaseInFlight = false;
+@@ -692,6 +693,8 @@ class ResponsesWsSession {
+   // preparedContext, but never touches this.upstream/this.upstreamReady; the caller decides
+   // whether a new upstream socket is needed.
+   async runPrepare(message, responseBody) {
++    // A prepare/connect failure for this turn must not reuse the previous intent.
++    this.upstreamRequestIntent = null;
+     const prepared = await callInternal(
+       this.fetchImpl,
+       this.baseUrl,
+@@ -830,12 +833,30 @@ class ResponsesWsSession {
+       return {
+         upstream,
+         firstMessage: withPreparedResponseCreate(firstMessage, prepared.json.response),
++        preparedBody: prepared.json.response,
+       };
+     })();
+ 
+     return this.upstreamReady;
+   }
+ 
++  sendPreparedResponse(upstream, message, preparedBody) {
++    const serialized = jsonStringifySafe(message);
++    // Keep only badge fields, not a second copy of the request. Preserve an
++    // explicit null effort so it takes precedence over the nested effort.
++    this.upstreamRequestIntent = {
++      service_tier: preparedBody?.service_tier,
++      reasoning_effort: preparedBody?.reasoning_effort,
++      reasoning: { effort: preparedBody?.reasoning?.effort },
++    };
++    try {
++      upstream.send(serialized);
++    } catch (error) {
++      this.upstreamRequestIntent = null;
++      throw error;
++    }
++  }
++
+   async forwardClientMessage(message) {
+     if (getResponseCreatePayload(message) !== null) {
+       this.turnStartedAt = Date.now();
+@@ -843,8 +864,8 @@ class ResponsesWsSession {
+     }
+     try {
+       if (!this.upstream) {
+-        const { upstream, firstMessage } = await this.ensureUpstream(message);
+-        upstream.send(jsonStringifySafe(firstMessage));
++        const { upstream, firstMessage, preparedBody } = await this.ensureUpstream(message);
++        this.sendPreparedResponse(upstream, firstMessage, preparedBody);
+         return;
+       }
+       // #7388: a reused WS connection forwards subsequent response.create
+@@ -859,8 +880,10 @@ class ResponsesWsSession {
+         // otherwise every turn after the first bypasses the whole pipeline. This reuses
+         // the already-established upstream transport; it must NOT recreate the socket.
+         const prepared = await this.runPrepare(message, nextTurnBody);
+-        this.upstream.send(
+-          jsonStringifySafe(withPreparedResponseCreate(message, prepared.json.response))
++        this.sendPreparedResponse(
++          this.upstream,
++          withPreparedResponseCreate(message, prepared.json.response),
++          prepared.json.response
+         );
+         return;
+       }
+@@ -961,6 +984,9 @@ class ResponsesWsSession {
+     if (this.loggedTurnIds.has(turnId)) return;
+     this.loggedTurnIds.add(turnId);
+ 
++    const upstreamRequestIntent = this.upstreamRequestIntent;
++    if (turnId !== SESSION_TERMINAL_TURN_KEY) this.upstreamRequestIntent = null;
++
+     const finishedAt = Date.now();
+     // No turn in flight (e.g. upstream closed after the last turn finished): the row covers
+     // no request, so it gets no duration or TTFT instead of the previous turn's.
+@@ -988,6 +1014,7 @@ class ResponsesWsSession {
+           errorCode,
+           errorMessage,
+           clientRequest: this.currentRequestBody || this.firstResponseBody,
++          upstreamRequestIntent,
+           terminalMessage,
+           responseBody,
+           sourceFormat: "openai-responses",
+diff --git a/src/app/api/internal/codex-responses-ws/history.ts b/src/app/api/internal/codex-responses-ws/history.ts
+index 200788afa5..2f855e529f 100644
+--- a/src/app/api/internal/codex-responses-ws/history.ts
++++ b/src/app/api/internal/codex-responses-ws/history.ts
+@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
+ import { getApiKeyMetadata } from "@/lib/db/apiKeys";
+ import { extractWsTokenFromRequest } from "@/lib/ws/handshake";
+ import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error.ts";
++import { resolveRequestedServiceTier } from "@omniroute/open-sse/handlers/chatCore/serviceTier.ts";
++import { readUpstreamReasoningEffort } from "@/shared/reasoning/upstreamEffort";
+ 
+ const CODEX_RESPONSES_WS_URL = "wss://chatgpt.com/backend-api/codex/responses";
+ type JsonRecord = Record<string, unknown>;
+@@ -198,9 +200,12 @@ function buildCallLogEntry(body: JsonRecord, context: ResponsesWsHistoryContext)
+     status: context.status,
+     model: context.model,
+     requestedModel: context.requestedModel,
++    requestedServiceTier: resolveRequestedServiceTier(context.provider, body.upstreamRequestIntent),
++    reasoningEffortUpstream: readUpstreamReasoningEffort(body.upstreamRequestIntent),
+     provider: context.provider,
+     connectionId: context.connectionId,
+     duration: context.durationMs,
++    ttftMs: context.firstOutputMs,
+     tokens: context.usage,
+     requestType: "responses_websocket",
+     sourceFormat: context.sourceFormat,
 diff --git a/src/app/api/usage/call-logs/route.ts b/src/app/api/usage/call-logs/route.ts
 index 9408426053..fd54d78509 100644
 --- a/src/app/api/usage/call-logs/route.ts
@@ -345,11 +549,25 @@ index 4ab52c19ae..e74f2ad584 100644
      const row = db
        .prepare("SELECT 1 FROM _omniroute_migrations WHERE version = ? AND name = ?")
        .get(legacy.version, legacy.name);
+diff --git a/src/lib/db/migrations/20261120120000_call_logs_requested_service_tier.sql b/src/lib/db/migrations/20261120120000_call_logs_requested_service_tier.sql
+new file mode 100644
+index 0000000000..38e41adab1
+--- /dev/null
++++ b/src/lib/db/migrations/20261120120000_call_logs_requested_service_tier.sql
+@@ -0,0 +1,8 @@
++-- The runner rehomes the downstream v3.8.52 213 ledger entry before applying
++-- official 213. This bridge also repairs databases that already recorded 226
++-- before that rehome; existing columns are skipped without erasing their values.
++ALTER TABLE api_keys ADD COLUMN preferred_connections TEXT;
++
++-- Records the normalized service tier actually serialized to a Codex upstream
++-- request. Existing v3.8.52 downstream databases retain their values.
++ALTER TABLE call_logs ADD COLUMN requested_service_tier TEXT DEFAULT NULL;
 diff --git a/src/lib/db/schemaColumns.ts b/src/lib/db/schemaColumns.ts
-index dfb0ac6781..83b1088a4c 100644
+index dfb0ac6781..e7fa65140f 100644
 --- a/src/lib/db/schemaColumns.ts
 +++ b/src/lib/db/schemaColumns.ts
-@@ -288,6 +288,11 @@ export function ensureCallLogsColumns(db: SqliteDatabase) {
+@@ -288,6 +288,15 @@ export function ensureCallLogsColumns(db: SqliteDatabase) {
        db.exec("ALTER TABLE call_logs ADD COLUMN session_tag TEXT DEFAULT NULL");
        console.log("[DB] Added call_logs.session_tag column");
      }
@@ -358,15 +576,22 @@ index dfb0ac6781..83b1088a4c 100644
 +      db.exec("ALTER TABLE call_logs ADD COLUMN requested_service_tier TEXT DEFAULT NULL");
 +      console.log("[DB] Added call_logs.requested_service_tier column");
 +    }
++    if (!columnNames.has("client_transport")) {
++      db.exec("ALTER TABLE call_logs ADD COLUMN client_transport TEXT DEFAULT NULL");
++      console.log("[DB] Added call_logs.client_transport column");
++    }
      // added by 214_call_logs_client_session_id; back-filled here because the call-log
      // INSERT names it on every write.
      if (!columnNames.has("client_session_id")) {
 diff --git a/src/lib/usage/callLogs.ts b/src/lib/usage/callLogs.ts
-index ceb8bc2aee..1c81075290 100644
+index ceb8bc2aee..4769de7dd2 100644
 --- a/src/lib/usage/callLogs.ts
 +++ b/src/lib/usage/callLogs.ts
-@@ -94,6 +94,8 @@ type CallLogSummaryRow = {
+@@ -92,8 +92,11 @@ type CallLogSummaryRow = {
+   id: string;
+   timestamp: string | null;
    method: string | null;
++  client_transport?: string | null;
    path: string | null;
    status: number | null;
 +  requested_service_tier?: string | null;
@@ -374,7 +599,26 @@ index ceb8bc2aee..1c81075290 100644
    model: string | null;
    requested_model: string | null;
    provider: string | null;
-@@ -399,7 +401,9 @@ function mapSummaryRow(row: CallLogSummaryRow) {
+@@ -391,15 +394,28 @@ function mapSummaryRow(row: CallLogSummaryRow) {
+       ? (requestSummary as Record<string, unknown>).upstreamHttp
+       : null
+   );
++  const clientTransport =
++    row.method === "WEBSOCKET"
++      ? "WS"
++      : row.request_type === UPSTREAM_HTTP_ATTEMPT
++        ? null
++        : row.client_transport === "HTTP" || row.client_transport === "SSE"
++          ? row.client_transport
++          : row.ttft_ms != null
++            ? "SSE"
++            : null;
+   return {
+     id: row.id,
+     timestamp: row.timestamp,
+     method: row.method,
++    clientTransport,
+     path: row.path,
      status: toNumber(row.status),
      model: row.model,
      requestedModel: applyNodePrefix(row.requested_model, provider, nodePrefix),
@@ -384,7 +628,7 @@ index ceb8bc2aee..1c81075290 100644
      providerDisplay: resolveProviderDisplay(provider, nodeName, nodePrefix),
      account: row.resolved_account || row.account,
      connectionId: row.connection_id,
-@@ -617,8 +621,11 @@ async function buildCallLogRow(entry: any, metadataOnly = false): Promise<Prepar
+@@ -617,8 +633,11 @@ async function buildCallLogRow(entry: any, metadataOnly = false): Promise<Prepar
      reasoningObservation.source === "encrypted"
        ? readEffortValue(entry.clientRequestBody ?? entry.requestBody)
        : null;
@@ -398,7 +642,19 @@ index ceb8bc2aee..1c81075290 100644
    const errorType = toStoredErrorType(
      classifyCallLogError(entry.status, entry.error, entry.provider)
    );
-@@ -653,6 +660,7 @@ async function buildCallLogRow(entry: any, metadataOnly = false): Promise<Prepar
+@@ -647,12 +666,19 @@ async function buildCallLogRow(entry: any, metadataOnly = false): Promise<Prepar
+     id: typeof entry.id === "string" && entry.id.length > 0 ? entry.id : generateLogId(),
+     timestamp: typeof entry.timestamp === "string" ? entry.timestamp : new Date().toISOString(),
+     method: entry.method || "POST",
++    clientTransport:
++      entry.method === "WEBSOCKET" || entry.requestType === UPSTREAM_HTTP_ATTEMPT
++        ? null
++        : entry.clientTransport === "SSE"
++          ? "SSE"
++          : "HTTP",
+     path: entry.path || "/v1/chat/completions",
+     status: entry.status || 0,
+     errorType,
      model: entry.model || "-",
      requestedModel: resolvedRequestedModel,
      provider: rawProvider,
@@ -406,21 +662,23 @@ index ceb8bc2aee..1c81075290 100644
      account,
      connectionId,
      duration: entry.duration || 0,
-@@ -783,7 +791,7 @@ function insertCallLogRow(prepared: PreparedCallLogRow): void {
+@@ -783,7 +809,8 @@ function insertCallLogRow(prepared: PreparedCallLogRow): void {
    const insertStmt = db.prepare(
      `
        INSERT INTO call_logs (
 -        id, timestamp, method, path, status, model, requested_model, provider,
-+        id, timestamp, method, path, status, model, requested_model, requested_service_tier, provider,
++        id, timestamp, method, client_transport, path, status, model, requested_model,
++        requested_service_tier, provider,
          account, connection_id, duration, ttft_ms, tokens_in, tokens_out,
          tokens_cache_read, tokens_cache_creation, tokens_reasoning, tokens_compressed,
          reasoning_source, reasoning_chars,
-@@ -798,7 +806,7 @@ function insertCallLogRow(prepared: PreparedCallLogRow): void {
+@@ -798,7 +825,8 @@ function insertCallLogRow(prepared: PreparedCallLogRow): void {
          added_wait_ms, added_wait_cause, queue_wait_ms${resilienceCol}
        )
        VALUES (
 -        @id, @timestamp, @method, @path, @status, @model, @requestedModel, @provider,
-+        @id, @timestamp, @method, @path, @status, @model, @requestedModel, @requestedServiceTier, @provider,
++        @id, @timestamp, @method, @clientTransport, @path, @status, @model, @requestedModel,
++        @requestedServiceTier, @provider,
          @account, @connectionId, @duration, @ttftMs, @tokensIn, @tokensOut,
          @tokensCacheRead, @tokensCacheCreation, @tokensReasoning, @tokensCompressed,
          @reasoningSource, @reasoningChars,
@@ -460,7 +718,7 @@ index aa97284ff1..71cf449758 100644
      normalized.clientEndpoint = toStringOrNull(metadata.clientEndpoint) || null;
    }
 diff --git a/src/shared/components/RequestLoggerV2.tsx b/src/shared/components/RequestLoggerV2.tsx
-index 36bf85d5ea..31727fa33c 100644
+index 36bf85d5ea..2c0f23f779 100644
 --- a/src/shared/components/RequestLoggerV2.tsx
 +++ b/src/shared/components/RequestLoggerV2.tsx
 @@ -1,6 +1,7 @@
@@ -471,7 +729,40 @@ index 36bf85d5ea..31727fa33c 100644
  import { requestGroupMetadata } from "./requestLoggerGroups";
  import Icon from "@/shared/components/Icon";
  
-@@ -1375,6 +1376,9 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, RequestLoggerV2Initial
+@@ -37,7 +38,7 @@ import Select from "./Select";
+ import RequestLoggerDetail from "./RequestLoggerDetail";
+ import RequestLogThroughput from "./RequestLogThroughput";
+ import { copyToClipboard } from "@/shared/utils/clipboard";
+-import { PROVIDER_COLORS, getProtocolColor, neutralBadge } from "@/shared/constants/colors";
++import { badgeTone, PROVIDER_COLORS, getProtocolColor, neutralBadge } from "@/shared/constants/colors";
+ import {
+   formatTime,
+   formatDuration,
+@@ -69,6 +70,12 @@ import {
+ // Reduced from 300 → 50 to avoid browser freeze and network saturation.
+ const PAGE_SIZE = 50;
+ 
++const TRANSPORT_BADGE_COLORS = {
++  HTTP: badgeTone("chart-2"),
++  SSE: badgeTone("chart-4"),
++  WS: badgeTone("chart-3"),
++};
++
+ const relatedLogsSchema = z.array(
+   z
+     .object({
+@@ -1364,6 +1371,10 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, RequestLoggerV2Initial
+                   const isActive = log.active === true;
+                   const protocolKey = isActive ? null : log.sourceFormat || log.provider;
+                   const protocol = protocolKey ? getProtocolColor(protocolKey, log.provider) : null;
++                  const transport = log.clientTransport;
++                  const transportColors = Object.hasOwn(TRANSPORT_BADGE_COLORS, transport)
++                    ? TRANSPORT_BADGE_COLORS[transport as keyof typeof TRANSPORT_BADGE_COLORS]
++                    : null;
+                   const compatLabel = getProviderDisplayLabel(log.provider, providerNodes);
+                   const providerColor =
+                     PROVIDER_COLORS[log.provider] ||
+@@ -1375,6 +1386,9 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, RequestLoggerV2Initial
                    const cacheSourceMeta = getCacheSourceMeta(log.cacheSource);
                    const isSemanticCache = cacheSourceMeta?.key === "semantic";
                    const accountLabel = maskAccount(log.account, emailsVisible);
@@ -481,7 +772,7 @@ index 36bf85d5ea..31727fa33c 100644
                    const isHoveredGroup = !!hoveredCid && log.correlationId === hoveredCid;
  
                    return (
-@@ -1495,8 +1499,22 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, RequestLoggerV2Initial
+@@ -1495,8 +1509,22 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, RequestLoggerV2Initial
                        )}
                        {visibleColumns.model && (
                          <TableCell className="px-3 py-2 font-mono text-[11px] font-medium text-primary">
@@ -505,16 +796,59 @@ index 36bf85d5ea..31727fa33c 100644
                              {!isActive && log.groupStatus === "healed" && !log.isRetry && (
                                <span
                                  className="inline-flex items-center gap-0.5 rounded border border-success/25 bg-success/15 px-1 py-0 text-[8px] font-bold text-success"
+@@ -1592,16 +1620,29 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, RequestLoggerV2Initial
+                           {isActive ? (
+                             <span className="text-[10px] text-text-muted">—</span>
+                           ) : (
+-                            <span
+-                              className="inline-block rounded px-2 py-0.5 text-[9px] font-bold uppercase"
+-                              style={
+-                                protocol
+-                                  ? { backgroundColor: protocol.bg, color: protocol.text }
+-                                  : {}
+-                              }
+-                            >
+-                              {protocol?.label || "—"}
+-                            </span>
++                            <div className="flex items-center gap-1 whitespace-nowrap">
++                              {transportColors && (
++                                <span
++                                  className="inline-block rounded px-2 py-0.5 text-[9px] font-bold"
++                                  style={{
++                                    backgroundColor: transportColors.bg,
++                                    color: transportColors.text,
++                                  }}
++                                >
++                                  {transport}
++                                </span>
++                              )}
++                              <span
++                                className="inline-block rounded px-2 py-0.5 text-[9px] font-bold uppercase"
++                                style={
++                                  protocol
++                                    ? { backgroundColor: protocol.bg, color: protocol.text }
++                                    : {}
++                                }
++                              >
++                                {protocol?.label || "—"}
++                              </span>
++                            </div>
+                           )}
+                         </TableCell>
+                       )}
 diff --git a/src/shared/components/requestLoggerSignature.ts b/src/shared/components/requestLoggerSignature.ts
-index 944ebaa481..8c5487ac10 100644
+index 944ebaa481..ec96a26edf 100644
 --- a/src/shared/components/requestLoggerSignature.ts
 +++ b/src/shared/components/requestLoggerSignature.ts
-@@ -51,6 +51,6 @@ export function shouldTriggerInfiniteScroll(params: {
+@@ -51,6 +51,9 @@ export function shouldTriggerInfiniteScroll(params: {
  export function computeLogsSignature(data: unknown): string {
    const arr = Array.isArray(data) ? data : [];
    return arr
 -    .map((l: any) => l.id + ":" + l.status + ":" + l.duration + ":" + (l.tokens?.out || 0))
-+    .map((l: any) => l.id + ":" + l.status + ":" + l.duration + ":" + (l.tokens?.out || 0) + ":" + (l.requestedServiceTier ?? "") + ":" + (l.reasoningEffortUpstream ?? ""))
++    .map(
++      (l) =>
++        `${l.id}:${l.status}:${l.duration}:${l.tokens?.out || 0}:${l.requestedServiceTier ?? ""}:${l.reasoningEffortUpstream ?? ""}:${l.clientTransport ?? ""}`
++    )
      .join("|");
  }
 diff --git a/src/shared/reasoning/upstreamEffort.ts b/src/shared/reasoning/upstreamEffort.ts
@@ -594,6 +928,18 @@ index a7f9d4d2f6..ae5207b7bd 100644
  test("finalization while persistence is building still links its completed preview", async () => {
    const id = start();
    const saving = save(id);
+diff --git a/tests/unit/chatcore-semantic-cache.test.ts b/tests/unit/chatcore-semantic-cache.test.ts
+index 0832d4b255..c2790ebfce 100644
+--- a/tests/unit/chatcore-semantic-cache.test.ts
++++ b/tests/unit/chatcore-semantic-cache.test.ts
+@@ -371,6 +371,7 @@ test("checkSemanticCache returns a streaming SSE HIT (text/event-stream) when st
+   assert.ok(bodyText.includes("streamed cached answer"), "SSE body carries the cached content");
+   assert.ok(bodyText.trimEnd().endsWith("data: [DONE]"), "SSE body terminates with [DONE]");
+   assert.equal(persistCalls.length, 1, "persistAttemptLogs runs once on a streaming HIT too");
++  assert.equal(persistCalls[0].clientTransport, "SSE");
+ });
+ 
+ test("checkSemanticCache HITs even when the cached body has no usage (cost falls back to 0)", async () => {
 diff --git a/tests/unit/check-migration-numbering.test.ts b/tests/unit/check-migration-numbering.test.ts
 index ef523c0b7f..17a703e5f7 100644
 --- a/tests/unit/check-migration-numbering.test.ts
@@ -615,6 +961,18 @@ index ef523c0b7f..17a703e5f7 100644
  test("flags a filename without a zero-padded numeric prefix", () => {
    const files = ["001_a.sql", "add_index.sql", "2_short.sql"];
    const r = findMigrationAnomalies(files, EMPTY, EMPTY) as Anomalies;
+diff --git a/tests/unit/cursor-cli-proxy.test.ts b/tests/unit/cursor-cli-proxy.test.ts
+index 88ea70457e..3e3dbac127 100644
+--- a/tests/unit/cursor-cli-proxy.test.ts
++++ b/tests/unit/cursor-cli-proxy.test.ts
+@@ -395,6 +395,7 @@ describe("cursorCliProxy: forwarded RPCs", () => {
+     assert.equal(logs.length, 1);
+     assert.equal(logs[0].path, `${CURSOR_CLI_PROXY_PREFIX}/agent.v1.AgentService/RunSSE`);
+     assert.equal(logs[0].status, 200);
++    assert.equal(logs[0].clientTransport, "SSE");
+   });
+ 
+   it("maps upstream network failures to a sanitized 502", async () => {
 diff --git a/tests/unit/db-migrationrunner-constants-split.test.ts b/tests/unit/db-migrationrunner-constants-split.test.ts
 index aa83b11ac4..0d69ca27ac 100644
 --- a/tests/unit/db-migrationrunner-constants-split.test.ts
@@ -639,10 +997,10 @@ index aa83b11ac4..0d69ca27ac 100644
    });
 diff --git a/tests/unit/log-badges-reasoning.test.ts b/tests/unit/log-badges-reasoning.test.ts
 new file mode 100644
-index 0000000000..8bfe1fa426
+index 0000000000..7bdb82a50d
 --- /dev/null
 +++ b/tests/unit/log-badges-reasoning.test.ts
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,236 @@
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import fs from "node:fs";
@@ -676,6 +1034,29 @@ index 0000000000..8bfe1fa426
 +
 +test.afterEach(() => {
 +  clearPendingRequests();
++});
++
++test("call log list reports downstream transport without relying on request bodies or TTFT", async () => {
++  const base = { method: "POST", path: "/v1/responses", status: 200, noLog: true };
++  await saveCallLog({ ...base, id: "transport-http", requestBody: { stream: true } });
++  await saveCallLog({ ...base, id: "transport-sse", status: 499, clientTransport: "SSE" });
++  await saveCallLog({ ...base, id: "transport-ws", method: "WEBSOCKET", ttftMs: 12 });
++  await saveCallLog({ ...base, id: "transport-upstream", requestType: "upstream_http_attempt" });
++  await saveCallLog({ ...base, id: "transport-legacy-sse", ttftMs: 8 });
++  await saveCallLog({ ...base, id: "transport-legacy-unknown" });
++  core
++    .getDbInstance()
++    .prepare("UPDATE call_logs SET client_transport = NULL WHERE id LIKE 'transport-legacy-%'")
++    .run();
++
++  const rows = await getCallLogs({ search: "/v1/responses" });
++  const transports = new Map(rows.map((row) => [row.id, row.clientTransport]));
++  assert.equal(transports.get("transport-http"), "HTTP");
++  assert.equal(transports.get("transport-sse"), "SSE");
++  assert.equal(transports.get("transport-ws"), "WS");
++  assert.equal(transports.get("transport-upstream"), null);
++  assert.equal(transports.get("transport-legacy-sse"), "SSE");
++  assert.equal(transports.get("transport-legacy-unknown"), null);
 +});
 +
 +function startCapturedRequest(provider = "codex") {
@@ -856,136 +1237,6 @@ index 0000000000..8bfe1fa426
 +  assert.equal(legacy?.requestedServiceTier, null);
 +  assert.equal(legacy?.reasoningEffortUpstream, null);
 +});
-diff --git a/tests/unit/request-logger-request-intent-badges.test.tsx b/tests/unit/request-logger-request-intent-badges.test.tsx
-new file mode 100644
-index 0000000000..4b63f19c71
---- /dev/null
-+++ b/tests/unit/request-logger-request-intent-badges.test.tsx
-@@ -0,0 +1,110 @@
-+import React from "react";
-+import { cleanup, render, screen, within } from "@testing-library/react";
-+import { NextIntlClientProvider } from "next-intl";
-+import { afterEach, describe, expect, it, vi } from "vitest";
-+import RequestLoggerV2 from "../../src/shared/components/RequestLoggerV2";
-+import { computeLogsSignature } from "../../src/shared/components/requestLoggerSignature";
-+import messages from "../../src/i18n/messages/en.json";
-+
-+vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
-+vi.mock("../../src/shared/components/RequestLoggerDetail", () => ({ default: () => null }));
-+
-+afterEach(() => {
-+  cleanup();
-+  vi.unstubAllGlobals();
-+  localStorage.clear();
-+});
-+
-+const baseRow = {
-+  id: "row-1",
-+  model: "codex-model",
-+  provider: "codex",
-+  status: 200,
-+  duration: 100,
-+  timestamp: "2026-01-01T00:00:00.000Z",
-+  tokens: { in: 10, out: 20 },
-+};
-+
-+function renderLogRows(rows: Record<string, unknown>[]) {
-+  vi.stubGlobal(
-+    "fetch",
-+    vi.fn(async (url: string) => {
-+      const body = url.startsWith("/api/usage/call-logs?")
-+        ? rows
-+        : url === "/api/provider-nodes"
-+          ? { nodes: [] }
-+          : {};
-+      return new Response(JSON.stringify(body), { status: 200 });
-+    })
-+  );
-+
-+  return render(
-+    <NextIntlClientProvider locale="en" timeZone="UTC" messages={messages}>
-+      <RequestLoggerV2 />
-+    </NextIntlClientProvider>
-+  );
-+}
-+
-+describe("request-intent badges", () => {
-+  it("includes both serialized request-intent fields in the polling signature", () => {
-+    const priorityHigh = {
-+      ...baseRow,
-+      requestedServiceTier: "priority",
-+      reasoningEffortUpstream: "high",
-+    };
-+
-+    expect(computeLogsSignature([priorityHigh])).toBe(computeLogsSignature([{ ...priorityHigh }]));
-+    expect(computeLogsSignature([priorityHigh])).not.toBe(
-+      computeLogsSignature([{ ...priorityHigh, requestedServiceTier: null }])
-+    );
-+    expect(computeLogsSignature([priorityHigh])).not.toBe(
-+      computeLogsSignature([{ ...priorityHigh, reasoningEffortUpstream: "xhigh" }])
-+    );
-+  });
-+
-+  it("renders Fast and a known reasoning effort together, never for flex/default or unknown intent", async () => {
-+    renderLogRows([
-+      {
-+        ...baseRow,
-+        requestedServiceTier: "priority",
-+        reasoningEffortUpstream: "high",
-+      },
-+      {
-+        ...baseRow,
-+        id: "flex",
-+        model: "flex-model",
-+        requestedServiceTier: "flex",
-+        reasoningEffortUpstream: "xhigh",
-+      },
-+      {
-+        ...baseRow,
-+        id: "default",
-+        model: "default-model",
-+        requestedServiceTier: "default",
-+        reasoningEffortUpstream: null,
-+      },
-+      {
-+        ...baseRow,
-+        id: "unknown",
-+        model: "unknown-model",
-+        requestedServiceTier: null,
-+        reasoningEffortUpstream: "unknown",
-+      },
-+    ]);
-+
-+    const fast = await screen.findByRole("img", { name: "Fast requested" });
-+    expect(fast.tagName.toLowerCase()).toBe("svg");
-+    expect(fast.querySelector("path")).not.toBeNull();
-+    expect(screen.queryByText("bolt", { exact: true })).toBeNull();
-+    const fastCell = fast.closest("td");
-+    expect(fastCell).not.toBeNull();
-+    expect(within(fastCell!).getByText("codex-model")).toBeTruthy();
-+    const description = "Reasoning effort sent upstream, not the actual number of reasoning tokens";
-+    expect(within(fastCell!).getByLabelText(`${description}: high`).textContent).toBe("high");
-+    expect(screen.getByLabelText(`${description}: xhigh`).textContent).toBe("xhigh");
-+    const modelBadges = screen.getAllByTitle(description).filter((element) => element.closest("td"));
-+    expect(modelBadges.map((element) => element.textContent)).toEqual(["high", "xhigh"]);
-+    expect(screen.queryAllByRole("img", { name: "Fast requested" })).toHaveLength(1);
-+    expect(screen.queryByText("unknown", { exact: true })).toBeNull();
-+  });
-+});
-diff --git a/src/lib/db/migrations/20261120120000_call_logs_requested_service_tier.sql b/src/lib/db/migrations/20261120120000_call_logs_requested_service_tier.sql
-new file mode 100644
-index 0000000000..38e41adab1
---- /dev/null
-+++ b/src/lib/db/migrations/20261120120000_call_logs_requested_service_tier.sql
-@@ -0,0 +1,8 @@
-+-- The runner rehomes the downstream v3.8.52 213 ledger entry before applying
-+-- official 213. This bridge also repairs databases that already recorded 226
-+-- before that rehome; existing columns are skipped without erasing their values.
-+ALTER TABLE api_keys ADD COLUMN preferred_connections TEXT;
-+
-+-- Records the normalized service tier actually serialized to a Codex upstream
-+-- request. Existing v3.8.52 downstream databases retain their values.
-+ALTER TABLE call_logs ADD COLUMN requested_service_tier TEXT DEFAULT NULL;
 diff --git a/tests/unit/migration-log-badge-bridge.test.ts b/tests/unit/migration-log-badge-bridge.test.ts
 new file mode 100644
 index 0000000000..842b917acc
@@ -1128,126 +1379,179 @@ index 0000000000..842b917acc
 +  assert.equal(ledgerName(db, UTC_VERSION), TIER_MIGRATION);
 +  assert.equal(ledgerName(db, "226"), "request_cost_ledger_read_indexes");
 +});
-diff --git a/scripts/dev/responses-ws-proxy.mjs b/scripts/dev/responses-ws-proxy.mjs
-index 7222076b..75af8259 100644
---- a/scripts/dev/responses-ws-proxy.mjs
-+++ b/scripts/dev/responses-ws-proxy.mjs
-@@ -523,6 +523,7 @@ class ResponsesWsSession {
-     this.firstResponseBody = null;
-     this.currentRequestBody = null;
-     this.preparedContext = null;
-+    this.upstreamRequestIntent = null;
-     this.leaseId = null;
-     this.leaseReleased = false;
-     this.leaseReleaseInFlight = false;
-@@ -692,6 +693,8 @@ class ResponsesWsSession {
-   // preparedContext, but never touches this.upstream/this.upstreamReady; the caller decides
-   // whether a new upstream socket is needed.
-   async runPrepare(message, responseBody) {
-+    // A prepare/connect failure for this turn must not reuse the previous intent.
-+    this.upstreamRequestIntent = null;
-     const prepared = await callInternal(
-       this.fetchImpl,
-       this.baseUrl,
-@@ -830,12 +833,30 @@ class ResponsesWsSession {
-       return {
-         upstream,
-         firstMessage: withPreparedResponseCreate(firstMessage, prepared.json.response),
-+        preparedBody: prepared.json.response,
-       };
-     })();
- 
-     return this.upstreamReady;
-   }
- 
-+  sendPreparedResponse(upstream, message, preparedBody) {
-+    const serialized = jsonStringifySafe(message);
-+    // Keep only badge fields, not a second copy of the request. Preserve an
-+    // explicit null effort so it takes precedence over the nested effort.
-+    this.upstreamRequestIntent = {
-+      service_tier: preparedBody?.service_tier,
-+      reasoning_effort: preparedBody?.reasoning_effort,
-+      reasoning: { effort: preparedBody?.reasoning?.effort },
+diff --git a/tests/unit/request-logger-request-intent-badges.test.tsx b/tests/unit/request-logger-request-intent-badges.test.tsx
+new file mode 100644
+index 0000000000..dd149cf939
+--- /dev/null
++++ b/tests/unit/request-logger-request-intent-badges.test.tsx
+@@ -0,0 +1,144 @@
++import React from "react";
++import { cleanup, render, screen, within } from "@testing-library/react";
++import { NextIntlClientProvider } from "next-intl";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import RequestLoggerV2 from "../../src/shared/components/RequestLoggerV2";
++import { computeLogsSignature } from "../../src/shared/components/requestLoggerSignature";
++import messages from "../../src/i18n/messages/en.json";
++
++vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
++vi.mock("../../src/shared/components/RequestLoggerDetail", () => ({ default: () => null }));
++
++afterEach(() => {
++  cleanup();
++  vi.unstubAllGlobals();
++  localStorage.clear();
++});
++
++const baseRow = {
++  id: "row-1",
++  model: "codex-model",
++  provider: "codex",
++  status: 200,
++  duration: 100,
++  timestamp: "2026-01-01T00:00:00.000Z",
++  tokens: { in: 10, out: 20 },
++};
++
++function renderLogRows(rows: Record<string, unknown>[]) {
++  vi.stubGlobal(
++    "fetch",
++    vi.fn(async (url: string) => {
++      const body = url.startsWith("/api/usage/call-logs?")
++        ? rows
++        : url === "/api/provider-nodes"
++          ? { nodes: [] }
++          : {};
++      return new Response(JSON.stringify(body), { status: 200 });
++    })
++  );
++
++  return render(
++    <NextIntlClientProvider locale="en" timeZone="UTC" messages={messages}>
++      <RequestLoggerV2 />
++    </NextIntlClientProvider>
++  );
++}
++
++describe("request-intent badges", () => {
++  it("includes both serialized request-intent fields in the polling signature", () => {
++    const priorityHigh = {
++      ...baseRow,
++      requestedServiceTier: "priority",
++      reasoningEffortUpstream: "high",
 +    };
-+    try {
-+      upstream.send(serialized);
-+    } catch (error) {
-+      this.upstreamRequestIntent = null;
-+      throw error;
++
++    expect(computeLogsSignature([priorityHigh])).toBe(computeLogsSignature([{ ...priorityHigh }]));
++    expect(computeLogsSignature([priorityHigh])).not.toBe(
++      computeLogsSignature([{ ...priorityHigh, requestedServiceTier: null }])
++    );
++    expect(computeLogsSignature([priorityHigh])).not.toBe(
++      computeLogsSignature([{ ...priorityHigh, reasoningEffortUpstream: "xhigh" }])
++    );
++  });
++
++  it("renders Fast and a known reasoning effort together, never for flex/default or unknown intent", async () => {
++    renderLogRows([
++      {
++        ...baseRow,
++        requestedServiceTier: "priority",
++        reasoningEffortUpstream: "high",
++      },
++      {
++        ...baseRow,
++        id: "flex",
++        model: "flex-model",
++        requestedServiceTier: "flex",
++        reasoningEffortUpstream: "xhigh",
++      },
++      {
++        ...baseRow,
++        id: "default",
++        model: "default-model",
++        requestedServiceTier: "default",
++        reasoningEffortUpstream: null,
++      },
++      {
++        ...baseRow,
++        id: "unknown",
++        model: "unknown-model",
++        requestedServiceTier: null,
++        reasoningEffortUpstream: "unknown",
++      },
++    ]);
++
++    const fast = await screen.findByRole("img", { name: "Fast requested" });
++    expect(fast.tagName.toLowerCase()).toBe("svg");
++    expect(fast.querySelector("path")).not.toBeNull();
++    expect(screen.queryByText("bolt", { exact: true })).toBeNull();
++    const fastCell = fast.closest("td");
++    expect(fastCell).not.toBeNull();
++    expect(within(fastCell!).getByText("codex-model")).toBeTruthy();
++    const description = "Reasoning effort sent upstream, not the actual number of reasoning tokens";
++    expect(within(fastCell!).getByLabelText(`${description}: high`).textContent).toBe("high");
++    expect(screen.getByLabelText(`${description}: xhigh`).textContent).toBe("xhigh");
++    const modelBadges = screen.getAllByTitle(description).filter((element) => element.closest("td"));
++    expect(modelBadges.map((element) => element.textContent)).toEqual(["high", "xhigh"]);
++    expect(screen.queryAllByRole("img", { name: "Fast requested" })).toHaveLength(1);
++    expect(screen.queryByText("unknown", { exact: true })).toBeNull();
++  });
++
++  it("puts a distinct colored transport badge before the unchanged protocol badge", async () => {
++    const clientTransports = ["HTTP", "SSE", "WS", null];
++    renderLogRows(
++      clientTransports.map((clientTransport, index) => ({
++        ...baseRow,
++        id: `transport-${index}`,
++        model: `model-${index}`,
++        sourceFormat: "openai-responses",
++        clientTransport,
++      }))
++    );
++
++    const protocols = await screen.findAllByText("OpenAI-Responses", { exact: true });
++    expect(protocols).toHaveLength(clientTransports.length);
++    const backgrounds = new Set<string>();
++    const protocolBackground = protocols[3].style.backgroundColor;
++    expect(protocolBackground).not.toBe("");
++    for (const [index, protocol] of protocols.entries()) {
++      const transport = clientTransports[index];
++      expect(protocol.style.backgroundColor).toBe(protocolBackground);
++      const badge = protocol.previousElementSibling as HTMLElement | null;
++      if (transport) {
++        expect(badge?.textContent).toBe(transport);
++        const background = badge?.style.backgroundColor ?? "";
++        expect(background).not.toBe("");
++        expect(background).not.toBe(protocolBackground);
++        backgrounds.add(background);
++      } else {
++        expect(badge).toBeNull();
++      }
 +    }
-+  }
-+
-   async forwardClientMessage(message) {
-     if (getResponseCreatePayload(message) !== null) {
-       this.turnStartedAt = Date.now();
-@@ -843,8 +864,8 @@ class ResponsesWsSession {
-     }
-     try {
-       if (!this.upstream) {
--        const { upstream, firstMessage } = await this.ensureUpstream(message);
--        upstream.send(jsonStringifySafe(firstMessage));
-+        const { upstream, firstMessage, preparedBody } = await this.ensureUpstream(message);
-+        this.sendPreparedResponse(upstream, firstMessage, preparedBody);
-         return;
-       }
-       // #7388: a reused WS connection forwards subsequent response.create
-@@ -859,8 +880,10 @@ class ResponsesWsSession {
-         // otherwise every turn after the first bypasses the whole pipeline. This reuses
-         // the already-established upstream transport; it must NOT recreate the socket.
-         const prepared = await this.runPrepare(message, nextTurnBody);
--        this.upstream.send(
--          jsonStringifySafe(withPreparedResponseCreate(message, prepared.json.response))
-+        this.sendPreparedResponse(
-+          this.upstream,
-+          withPreparedResponseCreate(message, prepared.json.response),
-+          prepared.json.response
-         );
-         return;
-       }
-@@ -961,6 +984,9 @@ class ResponsesWsSession {
-     if (this.loggedTurnIds.has(turnId)) return;
-     this.loggedTurnIds.add(turnId);
++    expect(backgrounds.size).toBe(3);
++  });
++});
+diff --git a/tests/unit/request-logger-signature.test.ts b/tests/unit/request-logger-signature.test.ts
+index ec7fd295ca..ffd9bf5b8c 100644
+--- a/tests/unit/request-logger-signature.test.ts
++++ b/tests/unit/request-logger-signature.test.ts
+@@ -70,6 +70,7 @@ test("computeLogsSignature: changes when an in-progress request updates", () =>
+   assert.notEqual(computeLogsSignature(afterStatus), base);
+   assert.notEqual(computeLogsSignature(afterDuration), base);
+   assert.notEqual(computeLogsSignature(afterTokens), base);
++  assert.notEqual(computeLogsSignature([{ ...before[0], clientTransport: "SSE" }]), base);
+ });
  
-+    const upstreamRequestIntent = this.upstreamRequestIntent;
-+    if (turnId !== SESSION_TERMINAL_TURN_KEY) this.upstreamRequestIntent = null;
-+
-     const finishedAt = Date.now();
-     // No turn in flight (e.g. upstream closed after the last turn finished): the row covers
-     // no request, so it gets no duration or TTFT instead of the previous turn's.
-@@ -988,6 +1014,7 @@ class ResponsesWsSession {
-           errorCode,
-           errorMessage,
-           clientRequest: this.currentRequestBody || this.firstResponseBody,
-+          upstreamRequestIntent,
-           terminalMessage,
-           responseBody,
-           sourceFormat: "openai-responses",
-diff --git a/src/app/api/internal/codex-responses-ws/history.ts b/src/app/api/internal/codex-responses-ws/history.ts
---- a/src/app/api/internal/codex-responses-ws/history.ts
-+++ b/src/app/api/internal/codex-responses-ws/history.ts
-@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
- import { getApiKeyMetadata } from "@/lib/db/apiKeys";
- import { extractWsTokenFromRequest } from "@/lib/ws/handshake";
- import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error.ts";
-+import { resolveRequestedServiceTier } from "@omniroute/open-sse/handlers/chatCore/serviceTier.ts";
-+import { readUpstreamReasoningEffort } from "@/shared/reasoning/upstreamEffort";
+ test("computeLogsSignature: detects additions and deletions", () => {
+@@ -88,7 +89,7 @@ test("computeLogsSignature: non-array input collapses to empty", () => {
+ test("computeLogsSignature: missing tokens defaults out to 0", () => {
+   assert.equal(
+     computeLogsSignature([{ id: "a", status: 200, duration: 5 }]),
+-    "a:200:5:0"
++    computeLogsSignature([{ id: "a", status: 200, duration: 5, tokens: { out: 0 } }])
+   );
+ });
  
- const CODEX_RESPONSES_WS_URL = "wss://chatgpt.com/backend-api/codex/responses";
- type JsonRecord = Record<string, unknown>;
-@@ -198,9 +200,12 @@ function buildCallLogEntry(body: JsonRecord, context: ResponsesWsHistoryContext)
-     status: context.status,
-     model: context.model,
-     requestedModel: context.requestedModel,
-+    requestedServiceTier: resolveRequestedServiceTier(context.provider, body.upstreamRequestIntent),
-+    reasoningEffortUpstream: readUpstreamReasoningEffort(body.upstreamRequestIntent),
-     provider: context.provider,
-     connectionId: context.connectionId,
-     duration: context.durationMs,
-+    ttftMs: context.firstOutputMs,
-     tokens: context.usage,
-     requestType: "responses_websocket",
-     sourceFormat: context.sourceFormat,
 diff --git a/tests/unit/responses-ws-proxy-multi-turn-history.test.ts b/tests/unit/responses-ws-proxy-multi-turn-history.test.ts
+index fc9248a55e..c7985a6c6b 100644
 --- a/tests/unit/responses-ws-proxy-multi-turn-history.test.ts
 +++ b/tests/unit/responses-ws-proxy-multi-turn-history.test.ts
 @@ -13,6 +13,26 @@
@@ -1404,3 +1708,11 @@ diff --git a/tests/unit/responses-ws-proxy-multi-turn-history.test.ts b/tests/un
    } finally {
      ws.close();
      await close(server);
+diff --git a/src/lib/db/migrations/20261130120000_call_logs_client_transport.sql b/src/lib/db/migrations/20261130120000_call_logs_client_transport.sql
+new file mode 100644
+index 0000000000..b24b3258cf
+--- /dev/null
++++ b/src/lib/db/migrations/20261130120000_call_logs_client_transport.sql
+@@ -0,0 +1,2 @@
++-- Client-facing response transport; older rows can have no recorded transport.
++ALTER TABLE call_logs ADD COLUMN client_transport TEXT DEFAULT NULL;

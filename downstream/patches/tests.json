@@ -157,6 +157,10 @@
             "tests/unit/call-logs-correlation-sort.test.ts",
             "tests/unit/call-log-preview-persistence-disabled.test.ts",
             "tests/unit/call-log-linked-preview-detail.test.ts",
+            "tests/unit/chatcore-semantic-cache.test.ts",
+            "tests/unit/cursor-cli-proxy.test.ts",
+            "tests/unit/request-logger-signature.test.ts",
+            "tests/unit/request-logger-endpoints.test.ts",
             "tests/unit/responses-ws-proxy-turn-timing.test.mjs"
           ],
           "env": {

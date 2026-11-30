@@ -278,6 +278,24 @@ Commit those artifacts inside the `_tasks/` repo (`git -C _tasks …`), never in
 
 ## Git Workflow
 
+### Downstream patch maintenance
+
+On `downstream/patch-build`, the deliverable is the patch in the current checkout.
+Update the relevant `downstream/patches/*.patch` in place. Never create a branch or
+linked worktree for this workflow. This exception takes precedence over the general
+Git workflow below and the branch/worktree requirement in Hard Rule #19.
+
+Validate the written patch locally: start from the upstream SHA in `downstream/config.json`
+in a fresh temporary directory, apply `downstream/patches/series` in order, and run the
+patch's regression and related tests from `downstream/patches/tests.json` on that source.
+Testing an alternate copy does not validate the patch in the current checkout.
+
+Stop after reporting local changes and verification. A commit, push, PR, or release
+each requires explicit operator authorization for that action. A request to fix a patch,
+confirmation of the base branch, or passing tests authorizes none of them.
+
+### General development workflow
+
 ```bash
 # Never commit directly to main
 git checkout -b feat/your-feature
@@ -295,7 +313,7 @@ git push -u origin feat/your-feature
 - **commit-msg**: `check:ai-attribution` — rejects AI/bot `Co-Authored-By` trailers and AI-generation footers in the message (Hard Rule #16; human co-authors allowed; also in the `quality.yml` fast-gates loop (PR→`release/**`) and a PR-only `ci.yml` lint step (PR→`main`) — #14436)
 - **pre-push**: intentionally light (PATH/npm sanity only) — `any-budget` + `tracked-artifacts` already run on pre-commit and CI still enforces both; re-running them per push was pure double-pay (was Fase 6A.12 full pre-push gate; folded into pre-commit in #6716).
 
-### Worktree isolation (MANDATORY for every development task)
+### Worktree isolation (except downstream patch maintenance)
 
 Hard Rule #19: one worktree + dedicated branch per task, base branch confirmed with the
 operator first (usually the active `release/vX.Y.Z`). Non-negotiables:
@@ -400,6 +418,7 @@ is a short form, its complete binding text, rationale and incident history are i
 17. Never expose routes under `/api/services/` or `/dashboard/providers/services/*/embed/` without `isLocalOnlyPath()` classification in `src/server/authz/routeGuard.ts`. These routes can spawn child processes (`npm install`, `node`). Loopback enforcement happens unconditionally before any auth check — a leaked JWT via tunnel cannot trigger process spawning. See `docs/security/ROUTE_GUARD_TIERS.md`.
 18. Every bug fix must be validated before shipping: a failing-then-passing unit/integration test (TDD) OR a documented live test on the production VPS (192.168.0.15). A fix without either is not merged. See Testing → "Bug fix / issue triage protocol" and `docs/ops/HARD_RULES_DETAIL.md` → Rule 18 for the full decision tree.
 19. Never develop on the shared main checkout. Every development task runs in its own git worktree on its own dedicated branch, and you MUST confirm the base branch with the operator before creating the worktree/branch — never assume `main` or the currently checked-out branch. A `git checkout` in the shared checkout silently destroys other sessions' uncommitted work. Tear down only the worktrees/branches you created (by name, never `fix/*`/`feat/*` wildcards), leave other sessions' worktrees untouched, and end on the branch you started on (the active `release/vX.Y.Z`, never `main`). See Git Workflow → "Worktree isolation" and `docs/ops/WORKTREE_ISOLATION.md`.
+    **Downstream exception:** for `downstream/patch-build` patch maintenance, follow [Downstream patch maintenance](#downstream-patch-maintenance) instead of creating a branch or worktree.
 20. PII redaction/sanitization is **opt-in — never on by default**. The two data-mutating PII feature flags **MUST** keep `defaultValue: "false"` in `src/shared/constants/featureFlagDefinitions.ts`: `PII_REDACTION_ENABLED` (request-side) and `PII_RESPONSE_SANITIZATION` (response + streaming). Flipping either default to `"true"` requires explicit operator approval; opt-in is per-operator, never a silent default. Regression guard: `tests/unit/pii-opt-in-default.test.ts`. Full text: `docs/ops/HARD_RULES_DETAIL.md` → Rule 20.
 21. **Release-freeze — the FROZEN release branch belongs to the release captain; development does NOT stop (parallel-cycle model, 2026-07-04).** Before merging **any** PR, every campaign workflow **MUST** check `gh issue list --repo diegosouzapw/OmniRoute --label release-freeze --state open`. If active: **NEVER merge into the frozen `release/vX.Y.Z`** — retarget the PR to the **highest** `release/v*` (`gh pr edit <N> --base release/vX+1`, then VERIFY with `gh pr view <N> --json baseRefName` — the edit fails silently) and merge normally; **HOLD only when the highest release/v\* branch IS the frozen one**. **⛔ ONLY `/generate-release` may raise a release-freeze (Phase 0a; lifted at Phase 12c)** — never open, extend, re-open or close one autonomously (any other freeze needs the operator's explicit yes). Full text: `docs/ops/HARD_RULES_DETAIL.md` → Rule 21.
 22. **Cross-session safety — this repo is worked by MANY parallel sessions/agents at once; never step on another's in-flight work.** Two absolute bans (both recurring incidents):
