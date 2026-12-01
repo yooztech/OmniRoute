@@ -20,6 +20,9 @@ transport failures without returning native exceptions to clients.
 Keep classified Codex egress failures separate from account health. Retry safe
 pre-submission failures once after three seconds; report exhausted WS turns
 without closing the client transport.
+
+Keep per-turn Codex metadata on response.create. Honor WS payload limits
+independently of frame overhead, and retain usage for oversized history.
 ---
  open-sse/executors/dispatchPin.ts                  |    3 +-
  .../handlers/chatCore/nonStreamingProviderLeg.ts   |   31 +-
@@ -30,9 +33,10 @@ without closing the client transport.
  open-sse/utils/codexProxyEgress.ts                 |   40 +
  open-sse/utils/proxyFetch.ts                       |   63 +-
  open-sse/utils/publicErrorIdentifiers.ts           |    1 +
- scripts/dev/responses-ws-proxy.mjs                 | 1172 ++++++++++++++-----
- src/app/api/internal/codex-responses-ws/route.ts   |  200 ++--
- src/shared/middleware/bodySizeGuard.ts             |    2 +
+ scripts/dev/responses-ws-proxy.mjs                 | 1341 +++++++++++++-----
+ src/app/api/internal/codex-responses-ws/history.ts |   11 +-
+ src/app/api/internal/codex-responses-ws/route.ts   |  216 +--
+ src/shared/middleware/bodySizeGuard.ts             |    3 +
  src/sse/handlers/chat.ts                           |    4 +
  src/sse/handlers/chat/responsePolicies.ts          |   11 +-
  src/sse/handlers/chatHelpers.ts                    |   18 +-
@@ -41,18 +45,19 @@ without closing the client transport.
  src/sse/services/codexWsLease.ts                   |   17 +-
  src/sse/services/credentialSelectionOptions.ts     |    2 +
  tests/unit/14531-codex-ws-registry-proxy.test.ts   |   28 +-
- tests/unit/body-size-guard.test.ts                 |   12 +
- tests/unit/codex-http-proxy-egress.test.ts         |  233 ++++
+ tests/unit/body-size-guard.test.ts                 |   54 +
+ tests/unit/codex-account-catalog-routing.test.ts   |    7 +-
+ tests/unit/codex-http-proxy-egress.test.ts         |  233 +++
  tests/unit/codex-responses-ws-custom-tools.test.ts |   29 +-
- tests/unit/codex-ws-lease-contract.test.ts         |  218 +++-
- .../unit/codex-ws-policy-enforcement-6564.test.ts  |  139 ++-
+ tests/unit/codex-ws-lease-contract.test.ts         |  218 ++-
+ .../unit/codex-ws-policy-enforcement-6564.test.ts  |  139 +-
  .../responses-ws-proxy-compression-parity.test.ts  |    1 +
  .../responses-ws-proxy-error-sanitization.test.mjs |    1 +
- ...sponses-ws-proxy-lifecycle-diagnostics.test.mjs | 1209 ++++++++++++++++++++
- .../responses-ws-proxy-multi-turn-history.test.ts  |    1 +
+ ...sponses-ws-proxy-lifecycle-diagnostics.test.mjs | 1484 ++++++++++++++++++++
+ .../responses-ws-proxy-multi-turn-history.test.ts  |    7 +
  tests/unit/responses-ws-proxy-turn-timing.test.mjs |    1 +
- tests/unit/responses-ws-proxy.test.mjs             |   46 +-
- 31 files changed, 3099 insertions(+), 488 deletions(-)
+ tests/unit/responses-ws-proxy.test.mjs             |   50 +-
+ 33 files changed, 3566 insertions(+), 552 deletions(-)
 
 diff --git a/open-sse/executors/dispatchPin.ts b/open-sse/executors/dispatchPin.ts
 index f719600..b49778b 100644
@@ -547,7 +552,7 @@ index 5f43b05..5fdd17a 100644
    "proxy_request_failed",
    "proxy_unavailable",
 diff --git a/scripts/dev/responses-ws-proxy.mjs b/scripts/dev/responses-ws-proxy.mjs
-index 75af825..c060e0f 100644
+index 75af825..808f852 100644
 --- a/scripts/dev/responses-ws-proxy.mjs
 +++ b/scripts/dev/responses-ws-proxy.mjs
 @@ -57,13 +57,15 @@ export const RESPONSES_WS_PUBLIC_PATHS = new Set([
@@ -568,6 +573,15 @@ index 75af825..c060e0f 100644
  const SESSION_TERMINAL_TURN_KEY = "__session_terminal__";
  
  class WebSocketInputTooLargeError extends Error {
+@@ -77,7 +79,7 @@ class WebSocketInputTooLargeError extends Error {
+ 
+ function normalizePositiveInteger(value, fallback) {
+   const parsed = Number(value);
+-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
++  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+ }
+ 
+ function isText(value) {
 @@ -123,7 +125,7 @@ function toStringOrNull(value) {
    return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
  }
@@ -585,7 +599,7 @@ index 75af825..c060e0f 100644
        },
      },
    };
-@@ -187,15 +190,174 @@ function responsesEventCarriesOutput(data) {
+@@ -187,25 +190,184 @@ function responsesEventCarriesOutput(data) {
    return false;
  }
  
@@ -723,7 +737,6 @@ index 75af825..c060e0f 100644
 +    errorCode,
 +    errorMessage: toStringOrNull(detail.message) || toStringOrNull(message.message) || fallbackMessage,
 +    terminalMessage: message,
-+    responseBody: response,
 +    retireSocket,
 +  };
 +}
@@ -737,14 +750,17 @@ index 75af825..c060e0f 100644
 -  const statusText = toStringOrNull(response.status) || "";
 +  const response = isRecord(message.response) ? message.response : null;
 +  const statusText = toStringOrNull(response?.status) || "";
- 
--  if (type === "response.completed" || type === "response.done" || statusText === "completed") {
++
 +  if (type === "error" || type === "response.failed") {
 +    const requestError = getResponseRequestError(message, response, type, firstReply);
 +    if (requestError || type === "error") return requestError;
 +  }
-+
-+  const incomplete = type === "response.incomplete" || statusText === "incomplete";
+ 
+-  if (type === "response.completed" || type === "response.done" || statusText === "completed") {
++  // Codex completes an interrupted response with response.incomplete, not
++  // with its separate response.interrupt acknowledgements.
++  const done = type === "response.done";
++  const incomplete = type === "response.incomplete" || (done && statusText === "incomplete");
 +  const reason = response?.incomplete_details?.reason;
 +  if (incomplete && reason !== "interrupted") {
 +    return {
@@ -756,15 +772,16 @@ index 75af825..c060e0f 100644
 +          ? reason
 +          : "Codex upstream response incomplete",
 +      terminalMessage: message,
-+      responseBody: response,
 +    };
 +  }
 +
-+  if (incomplete || type === "response.completed" || type === "response.done" || statusText === "completed") {
++  if (incomplete || type === "response.completed" || done || statusText === "completed") {
      return {
        status: 200,
        success: true,
-@@ -205,7 +367,7 @@ function getTerminalResponseEvent(rawData) {
+       terminalMessage: message,
+-      responseBody: response,
+     };
    }
  
    if (type === "response.failed" || type === "response.error" || statusText === "failed") {
@@ -773,7 +790,7 @@ index 75af825..c060e0f 100644
        ? response.error
        : isRecord(message.error)
          ? message.error
-@@ -216,7 +378,7 @@ function getTerminalResponseEvent(rawData) {
+@@ -216,10 +378,9 @@ function getTerminalResponseEvent(rawData) {
        errorCode: toStringOrNull(error?.code) || "upstream_response_failed",
        errorMessage:
          toStringOrNull(error?.message) ||
@@ -781,8 +798,11 @@ index 75af825..c060e0f 100644
 +        toStringOrNull(response?.error) ||
          "Codex upstream response failed",
        terminalMessage: message,
-       responseBody: response,
-@@ -252,55 +414,59 @@ export function encodeWsFrame(opcode, payload = Buffer.alloc(0)) {
+-      responseBody: response,
+     };
+   }
+ 
+@@ -252,55 +413,59 @@ export function encodeWsFrame(opcode, payload = Buffer.alloc(0)) {
    return Buffer.concat([header, payloadBuffer]);
  }
  
@@ -885,7 +905,7 @@ index 75af825..c060e0f 100644
    }
  
    return {
-@@ -475,7 +641,118 @@ async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload, f
+@@ -475,7 +640,144 @@ async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload, f
    } catch {
      json = null;
    }
@@ -969,6 +989,8 @@ index 75af825..c060e0f 100644
 +  console.warn(`[responses-ws-proxy] ${JSON.stringify({ stage, sessionId, code, ...fields })}`);
 +}
 +
++const CODEX_TURN_METADATA_HEADER = "x-codex-turn-metadata";
++
 +function getUpstreamHandshake({ upstreamUrl, browser, os, headers, proxy }) {
 +  const options = {
 +    browser: browser || newestChromeBrowser(),
@@ -977,13 +999,37 @@ index 75af825..c060e0f 100644
 +  };
 +  if (proxy) options.proxy = proxy;
 +
-+  // Compare header names without case or order, preserving the exact values
-+  // and the relative order of repeated names. Pass the original headers to wreq-js.
-+  const headerEntries = Object.entries(options.headers);
-+  for (const entry of headerEntries) entry[0] = entry[0].toLowerCase();
++  // Codex sends turn metadata in each response.create. Its upgrade header is
++  // only a compatibility projection and must not invalidate a healthy socket.
++  // Compare every other header by case-insensitive name and exact value, in
++  // stable order for repeated names. Pass the original headers to wreq-js.
++  const headerEntries = [];
++  let turnMetadata;
++  for (const [name, value] of Object.entries(options.headers)) {
++    const lower = name.toLowerCase();
++    if (lower === CODEX_TURN_METADATA_HEADER) turnMetadata = value;
++    else headerEntries.push([lower, value]);
++  }
 +  headerEntries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 +  const key = JSON.stringify([upstreamUrl, options.proxy, options.browser, options.os, headerEntries]);
-+  return { upstreamUrl, options, key };
++  return { upstreamUrl, options, key, turnMetadata };
++}
++
++function applyUpstreamTurnMetadata(body, turnMetadata) {
++  if (!isText(turnMetadata) || !body) return;
++  const metadata = body.client_metadata;
++  // A native frame may carry a richer blob than the header. Only use the
++  // freshly prepared header when there is no canonical blob on the frame.
++  if (metadata === undefined) {
++    body.client_metadata = { [CODEX_TURN_METADATA_HEADER]: turnMetadata };
++  } else if (
++    metadata &&
++    typeof metadata === "object" &&
++    !Array.isArray(metadata) &&
++    !Object.hasOwn(metadata, CODEX_TURN_METADATA_HEADER)
++  ) {
++    metadata[CODEX_TURN_METADATA_HEADER] = turnMetadata;
++  }
 +}
 +
 +function isUpstreamOpen(upstream) {
@@ -1005,9 +1051,12 @@ index 75af825..c060e0f 100644
  }
  
  class ResponsesWsSession {
-@@ -507,33 +784,33 @@ class ResponsesWsSession {
+@@ -505,35 +807,36 @@ class ResponsesWsSession {
+     this.pingIntervalMs = pingIntervalMs;
+     this.idleTimeoutMs = idleTimeoutMs;
      this.maxBufferBytes = normalizePositiveInteger(maxBufferBytes, DEFAULT_MAX_WS_BUFFER_BYTES);
-     this.maxMessageBytes = normalizePositiveInteger(maxMessageBytes, DEFAULT_MAX_WS_MESSAGE_BYTES);
+-    this.maxMessageBytes = normalizePositiveInteger(maxMessageBytes, DEFAULT_MAX_WS_MESSAGE_BYTES);
++    this.maxMessageBytes = maxMessageBytes;
      this.sessionId = randomUUID();
 -    this.startedAt = Date.now();
      // Per-turn timing. A reused connection serves many response.create turns, so
@@ -1021,7 +1070,8 @@ index 75af825..c060e0f 100644
 -    this.buffer = Buffer.alloc(0);
 +    this.buffer = null;
      this.fragmentOpcode = null;
-     this.fragmentParts = [];
+-    this.fragmentParts = [];
++    this.fragmentBuffer = null;
      this.fragmentBytes = 0;
 -    this.processing = Promise.resolve();
 +    this.processing = false;
@@ -1031,6 +1081,7 @@ index 75af825..c060e0f 100644
      this.upstream = null;
 -    this.upstreamReady = null;
 -    this.firstResponseBody = null;
++    this.upstreamRetired = false;
 +    this.upstreamHandshakeKey = null;
      this.currentRequestBody = null;
      this.preparedContext = null;
@@ -1050,7 +1101,7 @@ index 75af825..c060e0f 100644
      this.loggedTurnIds = new Set();
      this.lastSeenAt = Date.now();
  
-@@ -555,25 +832,30 @@ class ResponsesWsSession {
+@@ -555,27 +858,32 @@ class ResponsesWsSession {
    }
  
    enqueueData(chunk) {
@@ -1095,9 +1146,12 @@ index 75af825..c060e0f 100644
 +    this.queueTail = null;
 +    this.queuedFrameBytes = 0;
      this.fragmentOpcode = null;
-     this.fragmentParts = [];
+-    this.fragmentParts = [];
++    this.fragmentBuffer = null;
      this.fragmentBytes = 0;
-@@ -588,33 +870,152 @@ class ResponsesWsSession {
+   }
+ 
+@@ -588,73 +896,204 @@ class ResponsesWsSession {
      this.sendFrame(0x1, Buffer.from(jsonStringifySafe(payload), "utf8"));
    }
  
@@ -1115,18 +1169,27 @@ index 75af825..c060e0f 100644
 -    if (this.buffer.length + chunk.length > this.maxBufferBytes) {
 -      throw new WebSocketInputTooLargeError("WebSocket input buffer exceeds configured limit");
 +  readInputFrameHeader(buffer, offset) {
-+    const isClose = (buffer[offset] & 0x0f) === 0x8;
-+    if (isClose && buffer.length - offset >= 2) {
++    const opcode = buffer[offset] & 0x0f;
++    const control = opcode >= 0x8;
++    if (control && buffer.length - offset >= 2) {
 +      const length = buffer[offset + 1] & 0x7f;
-+      if (!(buffer[offset] & 0x80) || length === 1 || length > 125) {
-+        this.close(1002, "invalid_close_frame");
++      if (
++        !(buffer[offset] & 0x80) ||
++        !(buffer[offset + 1] & 0x80) ||
++        length > 125 ||
++        (opcode === 0x8 && length === 1)
++      ) {
++        this.close(1002, opcode === 0x8 ? "invalid_close_frame" : "invalid_control_frame");
 +        return null;
 +      }
      }
 -    this.buffer = Buffer.concat([this.buffer, chunk]);
 -    const parsed = decodeClientFrames(this.buffer, { maxPayloadBytes: this.maxMessageBytes });
 -    this.buffer = parsed.remaining;
-+    return readClientFrameHeader(buffer, offset, isClose ? 125 : this.maxMessageBytes);
++    // Check continuation payload bytes before allocating or unmasking the frame.
++    // Queued frames are counted in their message once dispatched in wire order.
++    const consumed = opcode === 0x0 && !this.processing ? this.fragmentBytes : 0;
++    return readClientFrameHeader(buffer, offset, control ? 125 : this.maxMessageBytes - consumed);
 +  }
  
 -    if (this.buffer.length > this.maxBufferBytes) {
@@ -1151,15 +1214,15 @@ index 75af825..c060e0f 100644
 +            : (current[1] & 0x7f) === 126 ? 4 : 10;
 +        const added = Math.min(target - partial.length, chunk.length - consumed);
 +        const length = partial.length + added;
-+        if (!isClose && this.queuedFrameBytes + length > this.maxBufferBytes) {
++        const limit =
++          this.processing && !isClose
++            ? Math.min(target, this.maxBufferBytes - this.queuedFrameBytes)
++            : target;
++        if (length > limit) {
 +          throw new WebSocketInputTooLargeError("WebSocket input buffer exceeds configured limit");
 +        }
 +        if (length > partial.bytes.length) {
-+          const capacity = Math.min(
-+            target,
-+            isClose ? target : this.maxBufferBytes - this.queuedFrameBytes,
-+            Math.max(length, partial.bytes.length * 2)
-+          );
++          const capacity = Math.min(limit, Math.max(length, partial.bytes.length * 2));
 +          const bytes = Buffer.allocUnsafe(capacity);
 +          partial.bytes.copy(bytes, 0, 0, partial.length);
 +          partial.bytes = bytes;
@@ -1192,9 +1255,11 @@ index 75af825..c060e0f 100644
 -      await this.handleFrame(frame);
 +      const end = header?.end ?? buffer.length;
 +      const availableEnd = Math.min(end, buffer.length);
-+      // A Close may be split across reads and is bounded by its 125-byte
-+      // control payload. Do not charge it to the application-data queue.
++      // Charge wire bytes only to work waiting behind an async dispatch. When
++      // idle, the active frame is bounded by its payload limit plus its header.
++      // A Close bypasses even a full queue so it can cancel the in-flight work.
 +      if (
++        this.processing &&
 +        !isClose &&
 +        this.queuedFrameBytes + availableEnd - (queuedStart ?? offset) > this.maxBufferBytes
 +      ) {
@@ -1219,7 +1284,7 @@ index 75af825..c060e0f 100644
 +    if (queuedStart !== null) {
 +      // Store undecoded wire batches so closing can drop the entire backlog.
 +      const bytes =
-+        queuedStart === 0 && offset === buffer.length
++        queuedStart === 0 && offset === buffer.buffer.byteLength
 +          ? buffer
 +          : Buffer.from(buffer.subarray(queuedStart, offset));
 +      const batch = { bytes, offset: 0, next: null };
@@ -1250,7 +1315,8 @@ index 75af825..c060e0f 100644
 +  drainFrames() {
 +    while (!this.closed && !this.processing && this.queueHead) {
 +      const batch = this.queueHead;
-+      const header = readClientFrameHeader(batch.bytes, batch.offset, this.maxMessageBytes);
++      const header = this.readInputFrameHeader(batch.bytes, batch.offset);
++      if (!header) return;
 +      batch.offset = header.end;
 +      if (batch.offset === batch.bytes.length) {
 +        this.queueHead = batch.next;
@@ -1265,17 +1331,55 @@ index 75af825..c060e0f 100644
      switch (frame.opcode) {
        case 0x0:
          if (this.fragmentOpcode === null) {
-@@ -634,7 +1035,7 @@ class ResponsesWsSession {
+           this.sendFailure("unexpected_continuation", "Unexpected continuation frame");
+           return;
+         }
+-        this.fragmentBytes += frame.payload.length;
+-        if (this.fragmentBytes > this.maxMessageBytes) {
+-          throw new WebSocketInputTooLargeError(
+-            "Fragmented WebSocket message exceeds configured limit"
+-          );
++        if (frame.payload.length > 0) {
++          const length = this.fragmentBytes + frame.payload.length;
++          if (length > this.fragmentBuffer.length) {
++            const bytes = Buffer.allocUnsafe(
++              Math.min(this.maxMessageBytes, Math.max(length, this.fragmentBuffer.length * 2))
++            );
++            this.fragmentBuffer.copy(bytes, 0, 0, this.fragmentBytes);
++            this.fragmentBuffer = bytes;
++          }
++          frame.payload.copy(this.fragmentBuffer, this.fragmentBytes);
++          this.fragmentBytes = length;
+         }
+-        this.fragmentParts.push(frame.payload);
+         if (frame.fin) {
+-          const payload = Buffer.concat(this.fragmentParts);
++          const payload = this.fragmentBuffer.subarray(0, this.fragmentBytes);
+           const opcode = this.fragmentOpcode;
            this.fragmentOpcode = null;
-           this.fragmentParts = [];
+-          this.fragmentParts = [];
++          this.fragmentBuffer = null;
            this.fragmentBytes = 0;
 -          await this.handleDataFrame(opcode, payload);
 +          return this.handleDataFrame(opcode, payload);
          }
          return;
        case 0x1:
-@@ -650,11 +1051,7 @@ class ResponsesWsSession {
-           }
+       case 0x2:
++        if (this.fragmentOpcode !== null) {
++          this.close(1002, "expected_continuation");
++          return;
++        }
+         if (!frame.fin) {
+           this.fragmentOpcode = frame.opcode;
+-          this.fragmentParts = [frame.payload];
++          this.fragmentBuffer = frame.payload;
+           this.fragmentBytes = frame.payload.length;
+-          if (this.fragmentBytes > this.maxMessageBytes) {
+-            throw new WebSocketInputTooLargeError(
+-              "Fragmented WebSocket message exceeds configured limit"
+-            );
+-          }
            return;
          }
 -        await this.handleDataFrame(frame.opcode, frame.payload);
@@ -1287,16 +1391,19 @@ index 75af825..c060e0f 100644
        case 0x9:
          this.sendFrame(0xa, frame.payload);
          return;
-@@ -666,7 +1063,7 @@ class ResponsesWsSession {
+@@ -666,10 +1105,7 @@ class ResponsesWsSession {
      }
    }
  
 -  async handleDataFrame(opcode, payload) {
+-    if (payload.length > this.maxMessageBytes) {
+-      throw new WebSocketInputTooLargeError("WebSocket message exceeds configured limit");
+-    }
 +  handleDataFrame(opcode, payload) {
-     if (payload.length > this.maxMessageBytes) {
-       throw new WebSocketInputTooLargeError("WebSocket message exceeds configured limit");
-     }
-@@ -684,17 +1081,15 @@ class ResponsesWsSession {
+     if (opcode !== 0x1) {
+       this.sendFailure("unsupported_payload", "Only UTF-8 text messages are supported");
+       return;
+@@ -684,17 +1120,15 @@ class ResponsesWsSession {
        return;
      }
  
@@ -1319,7 +1426,7 @@ index 75af825..c060e0f 100644
      const prepared = await callInternal(
        this.fetchImpl,
        this.baseUrl,
-@@ -703,29 +1098,43 @@ class ResponsesWsSession {
+@@ -703,29 +1137,43 @@ class ResponsesWsSession {
        {
          requestUrl: this.requestUrl,
          headers: getAuthHeaders(this.requestUrl, this.requestHeaders, this.forwarding),
@@ -1371,7 +1478,7 @@ index 75af825..c060e0f 100644
        account: toStringOrNull(prepared.json?.account),
        provider: toStringOrNull(prepared.json?.provider) || "codex",
        model: toStringOrNull(prepared.json?.model) || toStringOrNull(responseBody.model),
-@@ -740,104 +1149,123 @@ class ResponsesWsSession {
+@@ -740,104 +1188,125 @@ class ResponsesWsSession {
          toStringOrNull(responseBody.service_tier) || toStringOrNull(responseBody.serviceTier),
      };
  
@@ -1447,6 +1554,7 @@ index 75af825..c060e0f 100644
 +        }
 +        if (isUpstreamOpen(upstream)) {
 +          this.upstream = upstream;
++          this.upstreamRetired = false;
 +          this.upstreamHandshakeKey = key;
 +          this.bindUpstream(upstream);
 +          return upstream;
@@ -1538,6 +1646,7 @@ index 75af825..c060e0f 100644
 -    })();
 +  closeCurrentUpstream(flushUntil) {
 +    const upstream = this.upstream;
++    if (upstream) this.upstreamRetired = true;
 +    this.upstream = null;
 +    this.upstreamHandshakeKey = null;
 +    closeUpstream(upstream, flushUntil);
@@ -1578,7 +1687,7 @@ index 75af825..c060e0f 100644
    }
  
    sendPreparedResponse(upstream, message, preparedBody) {
-@@ -850,6 +1278,8 @@ class ResponsesWsSession {
+@@ -850,6 +1319,8 @@ class ResponsesWsSession {
        reasoning: { effort: preparedBody?.reasoning?.effort },
      };
      try {
@@ -1587,18 +1696,24 @@ index 75af825..c060e0f 100644
        upstream.send(serialized);
      } catch (error) {
        this.upstreamRequestIntent = null;
-@@ -857,92 +1287,206 @@ class ResponsesWsSession {
+@@ -857,92 +1328,215 @@ class ResponsesWsSession {
      }
    }
  
 -  async forwardClientMessage(message) {
 -    if (getResponseCreatePayload(message) !== null) {
+-      this.turnStartedAt = Date.now();
+-      this.turnFirstOutputAt = null;
 +  forwardClientMessage(message) {
 +    const upstream = this.upstream;
 +    if (upstream && !isUpstreamOpen(upstream)) {
 +      this.handleUpstreamDisconnect(upstream, 1011, "", false);
 +      return;
-+    }
+     }
+-    try {
+-      if (!this.upstream) {
+-        const { upstream, firstMessage, preparedBody } = await this.ensureUpstream(message);
+-        this.sendPreparedResponse(upstream, firstMessage, preparedBody);
 +    const responseBody = getResponseCreatePayload(message);
 +    if (responseBody !== null) {
 +      if (this.turnSubmitted) {
@@ -1612,29 +1727,8 @@ index 75af825..c060e0f 100644
 +            message: "Wait for the active response to finish before sending another response.create.",
 +          },
 +        });
-+        return;
-+      }
-+      this.loggedTurnIds.delete(SESSION_TERMINAL_TURN_KEY);
-       this.turnStartedAt = Date.now();
-       this.turnFirstOutputAt = null;
-     }
-+    const reused = upstream !== null;
-+    const started = Date.now();
-+    if (!reused || responseBody !== null) {
-+      return this.forwardPreparedMessage(message, responseBody).catch((error) =>
-+        this.handleForwardError(error, reused, started)
-+      );
-+    }
-+
-+    // Ordinary messages on an established socket can be submitted immediately,
-+    // including when a Close follows them in the same TCP read.
-+    this.forwardStage = "send";
-     try {
--      if (!this.upstream) {
--        const { upstream, firstMessage, preparedBody } = await this.ensureUpstream(message);
--        this.sendPreparedResponse(upstream, firstMessage, preparedBody);
--        return;
--      }
+         return;
+       }
 -      // #7388: a reused WS connection forwards subsequent response.create
 -      // turns straight through (ensureUpstream() only runs once); track each
 -      // turn's own request body so persistHistory() attaches the right
@@ -1652,9 +1746,28 @@ index 75af825..c060e0f 100644
 -          withPreparedResponseCreate(message, prepared.json.response),
 -          prepared.json.response
 -        );
--        return;
--      }
++      if (this.upstreamRetired && responseBody.previous_response_id != null) {
++        // Only the client has the full input needed on a replacement socket.
++        this.close(1011, "upstream_closed");
+         return;
+       }
 -      this.upstream.send(jsonStringifySafe(message));
++      this.loggedTurnIds.delete(SESSION_TERMINAL_TURN_KEY);
++      this.turnStartedAt = Date.now();
++      this.turnFirstOutputAt = null;
++    }
++    const reused = upstream !== null;
++    const started = Date.now();
++    if (!reused || responseBody !== null) {
++      return this.forwardPreparedMessage(message, responseBody).catch((error) =>
++        this.handleForwardError(error, reused, started)
++      );
++    }
++
++    // Ordinary messages on an established socket can be submitted immediately,
++    // including when a Close follows them in the same TCP read.
++    this.forwardStage = "send";
++    try {
 +      upstream.send(jsonStringifySafe(message));
      } catch (error) {
 -      if (error?.httpFallback) {
@@ -1670,6 +1783,7 @@ index 75af825..c060e0f 100644
 -          terminalMessage: failurePayload,
 -        });
 -        this.close(1013, "http_fallback_required");
+-        return;
 +      this.handleForwardError(error, reused, started);
 +    }
 +  }
@@ -1689,7 +1803,13 @@ index 75af825..c060e0f 100644
 +      } catch (error) {
 +        if (error?.code !== PROXY_EGRESS_CODE) throw error;
 +        if (!(await this.handleProxyEgressFailure())) return;
-+      }
+       }
+-      const code = error?.code || "upstream_websocket_connect_failed";
+-      const messageText = error instanceof Error ? error.message : String(error);
+-      // Hard Rule #12: the connect error can carry the upstream proxy URL (with its
+-      // credentials) or internal addresses. The client gets a fixed message; the raw text
+-      // stays in the server-side request history below.
+-      const failurePayload = this.sendFailure(code, "Upstream WebSocket connection failed");
 +    }
 +    if (this.closed) return;
 +    let upstream = this.upstream;
@@ -1700,18 +1820,15 @@ index 75af825..c060e0f 100644
 +
 +    const handshake = getUpstreamHandshake(prepared.json);
 +    const preparedBody = prepared.json.response;
-+    if (upstream && this.upstreamHandshakeKey !== handshake.key) {
-+      // Only the client can rebuild a delta against a replacement connection.
-+      if (responseBody.previous_response_id != null || preparedBody?.previous_response_id != null) {
-+        this.close(1011, "upstream_closed");
-         return;
-       }
--      const code = error?.code || "upstream_websocket_connect_failed";
--      const messageText = error instanceof Error ? error.message : String(error);
--      // Hard Rule #12: the connect error can carry the upstream proxy URL (with its
--      // credentials) or internal addresses. The client gets a fixed message; the raw text
--      // stays in the server-side request history below.
--      const failurePayload = this.sendFailure(code, "Upstream WebSocket connection failed");
++    const replaceUpstream = upstream && this.upstreamHandshakeKey !== handshake.key;
++    if (
++      (this.upstreamRetired || replaceUpstream) &&
++      (responseBody.previous_response_id != null || preparedBody?.previous_response_id != null)
++    ) {
++      this.close(1011, "upstream_closed");
++      return;
++    }
++    if (replaceUpstream) {
 +      // The account lease still belongs to this downstream session.
 +      this.closeCurrentUpstream();
 +      upstream = null;
@@ -1719,6 +1836,7 @@ index 75af825..c060e0f 100644
 +
 +    const ready = upstream ?? await this.connectUpstream(handshake);
 +    if (!ready || this.closed || this.upstream !== ready) return;
++    applyUpstreamTurnMetadata(preparedBody, handshake.turnMetadata);
 +    this.forwardStage = "send";
 +    this.sendPreparedResponse(ready, withPreparedResponseCreate(message, preparedBody), preparedBody);
 +  }
@@ -1866,9 +1984,11 @@ index 75af825..c060e0f 100644
    }
  
    releaseLeaseId(leaseId) {
-@@ -972,14 +1516,13 @@ class ResponsesWsSession {
+@@ -970,16 +1564,14 @@ class ResponsesWsSession {
+     errorCode = null,
+     errorMessage = null,
      terminalMessage = null,
-     responseBody = null,
+-    responseBody = null,
    } = {}) {
 -    if (!this.firstResponseBody) return;
 +    if (!this.currentRequestBody) return;
@@ -1884,7 +2004,7 @@ index 75af825..c060e0f 100644
      const turnId = toStringOrNull(terminalMessage?.response?.id) || SESSION_TERMINAL_TURN_KEY;
      if (this.loggedTurnIds.has(turnId)) return;
      this.loggedTurnIds.add(turnId);
-@@ -988,13 +1531,12 @@ class ResponsesWsSession {
+@@ -988,58 +1580,71 @@ class ResponsesWsSession {
      if (turnId !== SESSION_TERMINAL_TURN_KEY) this.upstreamRequestIntent = null;
  
      const finishedAt = Date.now();
@@ -1896,25 +2016,75 @@ index 75af825..c060e0f 100644
        this.turnFirstOutputAt === null ? null : Math.max(0, this.turnFirstOutputAt - turnStartedAt);
      try {
 -      await callInternal(
-+      const result = await callInternal(
-         this.fetchImpl,
-         this.baseUrl,
-         this.bridgeSecret,
-@@ -1013,7 +1555,7 @@ class ResponsesWsSession {
-           success,
-           errorCode,
-           errorMessage,
+-        this.fetchImpl,
+-        this.baseUrl,
+-        this.bridgeSecret,
+-        "log",
+-        {
+-          sessionId: this.sessionId,
+-          transport: "responses_websocket",
+-          requestUrl: this.requestUrl,
+-          headers: getAuthHeaders(this.requestUrl, this.requestHeaders, this.forwarding),
+-          path: new URL(this.requestUrl || "/v1/responses", "http://omniroute.local").pathname,
+-          startedAt: new Date(turnStartedAt).toISOString(),
+-          completedAt: new Date(finishedAt).toISOString(),
+-          durationMs: Math.max(0, finishedAt - turnStartedAt),
+-          firstOutputMs,
+-          status: toFiniteNumber(status),
+-          success,
+-          errorCode,
+-          errorMessage,
 -          clientRequest: this.currentRequestBody || this.firstResponseBody,
-+          clientRequest: this.currentRequestBody,
-           upstreamRequestIntent,
-           terminalMessage,
-           responseBody,
-@@ -1023,23 +1565,24 @@ class ResponsesWsSession {
-         },
-         this.forwarding
-       );
--    } catch {
--      // History logging must never break an already-established WebSocket session.
+-          upstreamRequestIntent,
+-          terminalMessage,
+-          responseBody,
+-          sourceFormat: "openai-responses",
+-          targetFormat: "openai-responses",
+-          ...this.preparedContext,
+-        },
+-        this.forwarding
++      const payload = {
++        sessionId: this.sessionId,
++        transport: "responses_websocket",
++        requestUrl: this.requestUrl,
++        headers: getAuthHeaders(this.requestUrl, this.requestHeaders, this.forwarding),
++        path: new URL(this.requestUrl || "/v1/responses", "http://omniroute.local").pathname,
++        startedAt: new Date(turnStartedAt).toISOString(),
++        completedAt: new Date(finishedAt).toISOString(),
++        durationMs: Math.max(0, finishedAt - turnStartedAt),
++        firstOutputMs,
++        status: toFiniteNumber(status),
++        success,
++        errorCode,
++        errorMessage,
++        clientRequest: this.currentRequestBody,
++        upstreamRequestIntent,
++        // This already contains the response, including its usage. Do not serialize it twice.
++        terminalMessage,
++        sourceFormat: "openai-responses",
++        targetFormat: "openai-responses",
++        ...this.preparedContext,
++      };
++      const post = () =>
++        callInternal(this.fetchImpl, this.baseUrl, this.bridgeSecret, "log", payload, this.forwarding);
++      let result = await post();
++      if (result.status === 413 && isRecord(terminalMessage?.response)) {
++        // Admission rejected the full record before persistence. Keep the real
++        // request and usage, explicitly marking the omitted terminal details.
++        const { id, model, status, usage } = terminalMessage.response;
++        payload.terminalMessage = {
++          type: terminalMessage.type,
++          response: {
++            id,
++            model,
++            status,
++            usage,
++            _omniroute_truncated: true,
++            reason: "history_payload_too_large",
++          },
++        };
++        result = await post();
++      }
 +      if (!result.ok) {
 +        warnWsFailure("history", this.sessionId, "responses_ws_history_log_failed", {
 +          status: result.status,
@@ -1926,7 +2096,9 @@ index 75af825..c060e0f 100644
 +        this.sessionId,
 +        "responses_ws_history_log_failed",
 +        failureDiagnostics(error)
-+      );
+       );
+-    } catch {
+-      // History logging must never break an already-established WebSocket session.
      }
    }
  
@@ -1947,7 +2119,7 @@ index 75af825..c060e0f 100644
  
      const reasonBuffer = Buffer.from(reason, "utf8");
      const payload = Buffer.allocUnsafe(2 + reasonBuffer.length);
-@@ -1056,17 +1599,17 @@ class ResponsesWsSession {
+@@ -1056,17 +1661,17 @@ class ResponsesWsSession {
      }, 50).unref?.();
    }
  
@@ -1972,7 +2144,27 @@ index 75af825..c060e0f 100644
    }
  }
  
-@@ -1095,21 +1638,6 @@ export function createResponsesWsProxy({
+@@ -1078,7 +1683,7 @@ export function createResponsesWsProxy({
+   pingIntervalMs = 25000,
+   idleTimeoutMs = 90000,
+   maxBufferBytes = DEFAULT_MAX_WS_BUFFER_BYTES,
+-  maxMessageBytes = DEFAULT_MAX_WS_MESSAGE_BYTES,
++  maxMessageBytes: configuredMessageBytes,
+ } = {}) {
+   if (!isText(baseUrl)) {
+     throw new Error("createResponsesWsProxy requires a baseUrl");
+@@ -1086,6 +1691,10 @@ export function createResponsesWsProxy({
+   if (!isText(bridgeSecret)) {
+     throw new Error("createResponsesWsProxy requires a bridgeSecret");
+   }
++  const maxMessageBytes = normalizePositiveInteger(
++    configuredMessageBytes,
++    DEFAULT_MAX_WS_MESSAGE_BYTES
++  );
+ 
+   return {
+     isResponsesWsPath,
+@@ -1095,21 +1704,6 @@ export function createResponsesWsProxy({
          return false;
        }
  
@@ -1994,7 +2186,7 @@ index 75af825..c060e0f 100644
        const upgradeHeader = String(req.headers.upgrade || "").toLowerCase();
        if (upgradeHeader !== "websocket") {
          writeHttpError(
-@@ -1167,6 +1695,20 @@ export function createResponsesWsProxy({
+@@ -1167,12 +1761,27 @@ export function createResponsesWsProxy({
            return true;
          }
  
@@ -2015,11 +2207,52 @@ index 75af825..c060e0f 100644
          const acceptKey = createHash("sha1").update(`${wsKey}${WS_GUID}`).digest("base64");
          const headers = [
            "HTTP/1.1 101 Switching Protocols",
+           "Upgrade: websocket",
+           "Connection: Upgrade",
+           `Sec-WebSocket-Accept: ${acceptKey}`,
++          `X-Codex-WebSocket-Max-Message-Bytes: ${maxMessageBytes}`,
+           "",
+           "",
+         ].join("\r\n");
+diff --git a/src/app/api/internal/codex-responses-ws/history.ts b/src/app/api/internal/codex-responses-ws/history.ts
+index 2f855e5..20a964e 100644
+--- a/src/app/api/internal/codex-responses-ws/history.ts
++++ b/src/app/api/internal/codex-responses-ws/history.ts
+@@ -37,13 +37,6 @@ function getTerminalMessage(body: JsonRecord): JsonRecord | null {
+   return isRecord(body.terminalMessage) ? body.terminalMessage : null;
+ }
+ 
+-function getTerminalResponseBody(body: JsonRecord): JsonRecord | null {
+-  if (isRecord(body.responseBody)) return body.responseBody;
+-  const terminalMessage = getTerminalMessage(body);
+-  if (isRecord(terminalMessage?.response)) return terminalMessage.response;
+-  return terminalMessage;
+-}
+-
+ function getErrorRecord(body: JsonRecord, responseBody: JsonRecord | null): JsonRecord | null {
+   if (isRecord(body.error)) return body.error;
+   if (isRecord(responseBody?.error)) return responseBody.error;
+@@ -145,7 +138,9 @@ async function buildHistoryContext(body: JsonRecord): Promise<ResponsesWsHistory
+   const metadata = await getApiKeyMetadataFromBody(body);
+   const requestBody = getResponseCreateBody(body);
+   const terminalMessage = getTerminalMessage(body);
+-  const responseBody = getTerminalResponseBody(body);
++  const responseBody = isRecord(terminalMessage?.response)
++    ? terminalMessage.response
++    : terminalMessage;
+   const usage = isRecord(responseBody?.usage) ? responseBody.usage : {};
+   const outcome = resolveOutcome(body, getErrorRecord(body, responseBody));
+   const timestamp = getTimestamp(body.startedAt);
 diff --git a/src/app/api/internal/codex-responses-ws/route.ts b/src/app/api/internal/codex-responses-ws/route.ts
-index 210c29e..1bdbde8 100644
+index 210c29e..6e66b75 100644
 --- a/src/app/api/internal/codex-responses-ws/route.ts
 +++ b/src/app/api/internal/codex-responses-ws/route.ts
-@@ -12,7 +12,11 @@ import { authorizeWebSocketHandshake, extractWsTokenFromRequest } from "@/lib/ws
+@@ -8,12 +8,22 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+ import { z } from "zod";
+ import { CodexExecutor } from "@omniroute/open-sse/executors/codex.ts";
+ import { getApiKeyMetadata } from "@/lib/db/apiKeys";
++import { getCachedBodySizeSettings } from "@/lib/db/readCache";
+ import { authorizeWebSocketHandshake, extractWsTokenFromRequest } from "@/lib/ws/handshake";
  import { getModelInfo } from "@/sse/services/model";
  import { resolveCcDiscoveryAliasStrip } from "@/lib/ccDiscoveryAliasResolve";
  import { getProviderCredentialsWithQuotaPreflight } from "@/sse/services/auth";
@@ -2030,9 +2263,15 @@ index 210c29e..1bdbde8 100644
 +  releaseCodexWsLease,
 +} from "@/sse/services/codexWsLease";
  import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
++import {
++  getBodySizeLimit,
++  readRequestBodyWithLimit,
++  RequestBodyTooLargeError,
++} from "@/shared/middleware/bodySizeGuard";
  import { checkAndRefreshToken } from "@/sse/services/tokenRefresh";
  import { resolveCodexWsModelInfo } from "./modelResolution";
-@@ -86,6 +90,8 @@ type CodexWsReasoningRoute = {
+ import { isFeatureFlagEnabled, isRequireApiKeyEnabled } from "@/shared/utils/featureFlags";
+@@ -86,6 +96,8 @@ type CodexWsReasoningRoute = {
    routingTags: ReturnType<typeof resolveRequestRoutingTags>;
  };
  
@@ -2041,7 +2280,7 @@ index 210c29e..1bdbde8 100644
  type CodexWsCredentials = {
    credentials: NonNullable<Awaited<ReturnType<typeof checkAndRefreshToken>>>;
    leaseId: string;
-@@ -318,6 +324,14 @@ function jsonError(status: number, code: string, message: string) {
+@@ -318,6 +330,14 @@ function jsonError(status: number, code: string, message: string) {
    );
  }
  
@@ -2056,7 +2295,7 @@ index 210c29e..1bdbde8 100644
  function normalizeUpstreamHeaders(headers: Record<string, string>): Record<string, string> {
    const result: Record<string, string> = {};
    for (const [key, value] of Object.entries(headers)) {
-@@ -367,6 +381,14 @@ async function authenticate(body: JsonRecord, { checkOrigin = false } = {}) {
+@@ -367,6 +387,14 @@ async function authenticate(body: JsonRecord, { checkOrigin = false } = {}) {
      return jsonError(403, "ws_origin_forbidden", "WebSocket origin not allowed");
    }
  
@@ -2071,7 +2310,7 @@ index 210c29e..1bdbde8 100644
    return NextResponse.json({
      ok: true,
      authenticated: auth.authenticated,
-@@ -421,9 +443,16 @@ async function prepareReasoningRoute(
+@@ -421,9 +449,16 @@ async function prepareReasoningRoute(
    };
    let decision = await resolveReasoningRoutingRule(routeInput);
    if (decision) {
@@ -2089,7 +2328,7 @@ index 210c29e..1bdbde8 100644
      if (decision.capability === "unsupported") {
        return {
          error: jsonError(
-@@ -433,13 +462,6 @@ async function prepareReasoningRoute(
+@@ -433,13 +468,6 @@ async function prepareReasoningRoute(
          ),
        };
      }
@@ -2103,7 +2342,7 @@ index 210c29e..1bdbde8 100644
    }
    return { decision, intent: reasoningIntent, sourceModels, routingTags };
  }
-@@ -447,25 +469,32 @@ async function prepareReasoningRoute(
+@@ -447,25 +475,32 @@ async function prepareReasoningRoute(
  async function resolveCodexCredentials(
    provider: string,
    model: string,
@@ -2141,7 +2380,7 @@ index 210c29e..1bdbde8 100644
      if (!leaseId) {
        excludedConnectionIds.push(credentials.connectionId);
        continue;
-@@ -475,7 +504,7 @@ async function resolveCodexCredentials(
+@@ -475,7 +510,7 @@ async function resolveCodexCredentials(
      try {
        refreshed = await checkAndRefreshToken(provider, credentials);
      } catch (error) {
@@ -2150,7 +2389,7 @@ index 210c29e..1bdbde8 100644
        return {
          error: jsonError(
            502,
-@@ -486,7 +515,7 @@ async function resolveCodexCredentials(
+@@ -486,7 +521,7 @@ async function resolveCodexCredentials(
      }
  
      if (!refreshed?.accessToken) {
@@ -2159,7 +2398,7 @@ index 210c29e..1bdbde8 100644
        return {
          error: jsonError(401, "codex_oauth_token_missing", "Codex OAuth access token is missing"),
        };
-@@ -506,11 +535,6 @@ async function resolveCodexCredentials(
+@@ -506,11 +541,6 @@ async function resolveCodexCredentials(
  async function resolveCodexRequestContext(
    body: JsonRecord
  ): Promise<CodexWsFailure | CodexWsRequestContext> {
@@ -2171,7 +2410,7 @@ index 210c29e..1bdbde8 100644
    const authResponse = await authenticate(body);
    if (!authResponse.ok) return { error: authResponse };
  
-@@ -568,14 +592,21 @@ async function resolveCodexRequestContext(
+@@ -568,14 +598,21 @@ async function resolveCodexRequestContext(
  }
  
  async function resolveCodexUpstreamContext(
@@ -2195,7 +2434,7 @@ index 210c29e..1bdbde8 100644
      return {
        error: jsonError(
          400,
-@@ -587,7 +618,8 @@ async function resolveCodexUpstreamContext(
+@@ -587,7 +624,8 @@ async function resolveCodexUpstreamContext(
    const credentialResult = await resolveCodexCredentials(
      provider,
      model,
@@ -2205,7 +2444,7 @@ index 210c29e..1bdbde8 100644
    );
    if ("error" in credentialResult) return credentialResult;
    let reasoningDecision = context.decision;
-@@ -606,7 +638,7 @@ async function resolveCodexUpstreamContext(
+@@ -606,7 +644,7 @@ async function resolveCodexUpstreamContext(
          capabilityModel: `codex/${model}`,
        });
      } catch (error) {
@@ -2214,7 +2453,7 @@ index 210c29e..1bdbde8 100644
        return {
          error: jsonError(
            502,
-@@ -616,7 +648,7 @@ async function resolveCodexUpstreamContext(
+@@ -616,7 +654,7 @@ async function resolveCodexUpstreamContext(
        };
      }
      if (reasoningDecision?.capability === "unsupported") {
@@ -2223,7 +2462,7 @@ index 210c29e..1bdbde8 100644
        return {
          error: jsonError(
            400,
-@@ -636,11 +668,11 @@ async function resolveCodexUpstreamContext(
+@@ -636,11 +674,11 @@ async function resolveCodexUpstreamContext(
    };
  }
  
@@ -2237,7 +2476,7 @@ index 210c29e..1bdbde8 100644
    try {
      // #14531: resolve through the same full cascade the HTTP path uses
      // (per-key → account → provider → combo → global, Proxy Registry first,
-@@ -653,45 +685,46 @@ async function resolveCodexProxy(
+@@ -653,45 +691,46 @@ async function resolveCodexProxy(
        apiKeyId ?? undefined,
        provider ?? undefined
      );
@@ -2299,7 +2538,7 @@ index 210c29e..1bdbde8 100644
    if ("error" in upstream) return upstream.error;
    const {
      responseBody,
-@@ -703,13 +736,10 @@ async function prepare(body: JsonRecord) {
+@@ -703,13 +742,10 @@ async function prepare(body: JsonRecord) {
    } = upstream;
    const reasoningDecision = upstream.reasoningDecision;
  
@@ -2316,7 +2555,7 @@ index 210c29e..1bdbde8 100644
      if (reasoningDecision) {
        const withDirective = attachReasoningRuleDirective(responseBodyWithMemory, reasoningDecision);
        reasoningRuleDirective = withDirective._omnirouteReasoningRule;
-@@ -735,7 +765,7 @@ async function prepare(body: JsonRecord) {
+@@ -735,7 +771,7 @@ async function prepare(body: JsonRecord) {
        responseBodyWithMemory,
        metadata?.codexServiceMode
      );
@@ -2325,7 +2564,7 @@ index 210c29e..1bdbde8 100644
        withApiKeyCodexServiceMode(
          provider,
          withReasoningRuleContext(refreshedCredentials, reasoningRuleDirective),
-@@ -744,7 +774,7 @@ async function prepare(body: JsonRecord) {
+@@ -744,7 +780,7 @@ async function prepare(body: JsonRecord) {
        context.clientHeaders,
        responseBodyWithMemory
      );
@@ -2334,7 +2573,7 @@ index 210c29e..1bdbde8 100644
        model,
        // This route already accepts native Responses input. Match HTTP passthrough
        // so the executor preserves custom tools and native tool-result history.
-@@ -755,22 +785,11 @@ async function prepare(body: JsonRecord) {
+@@ -755,22 +791,11 @@ async function prepare(body: JsonRecord) {
      transformed.model = model;
      delete transformed.stream;
      delete transformed.stream_options;
@@ -2358,7 +2597,7 @@ index 210c29e..1bdbde8 100644
        applyResponsesWsUpstreamHeaders(executor.buildHeaders(credentialsWithFingerprint, true), {
          provider,
          model,
-@@ -782,35 +801,54 @@ async function prepare(body: JsonRecord) {
+@@ -782,35 +807,54 @@ async function prepare(body: JsonRecord) {
      // WebSocket too. #14531: resolve it through the full per-connection
      // cascade (Proxy Registry + legacy store, per-key → account → provider →
      // combo → global) the HTTP path uses, not just the legacy key_value map.
@@ -2431,16 +2670,38 @@ index 210c29e..1bdbde8 100644
  }
  
  export async function POST(request: Request) {
+@@ -822,12 +866,18 @@ export async function POST(request: Request) {
+ 
+   let body: JsonRecord;
+   try {
+-    const parsed = bridgePayloadSchema.safeParse(await request.json());
++    const settings = await getCachedBodySizeSettings().catch(() => undefined);
++    const limit = getBodySizeLimit("/api/internal/codex-responses-ws", settings);
++    const bytes = await readRequestBodyWithLimit(request, limit);
++    const parsed = bridgePayloadSchema.safeParse(JSON.parse(new TextDecoder().decode(bytes)));
+     if (!parsed.success) {
+       return jsonError(400, "invalid_json", "Request body must be a JSON object");
+     }
+     body = parsed.data as JsonRecord;
+-  } catch {
++  } catch (error) {
++    if (error instanceof RequestBodyTooLargeError) {
++      return jsonError(413, "PAYLOAD_TOO_LARGE", error.message);
++    }
+     return jsonError(400, "invalid_json", "Request body must be JSON");
+   }
+ 
 diff --git a/src/shared/middleware/bodySizeGuard.ts b/src/shared/middleware/bodySizeGuard.ts
-index a1ec7ba..3761470 100644
+index a1ec7ba..1793409 100644
 --- a/src/shared/middleware/bodySizeGuard.ts
 +++ b/src/shared/middleware/bodySizeGuard.ts
-@@ -60,6 +60,8 @@ type BodySizeRule = {
+@@ -60,6 +60,9 @@ type BodySizeRule = {
  };
  
  const ROUTE_LIMITS: BodySizeRule[] = [
-+  // The native Responses WS bridge wraps a decoded 16 MiB message with routing metadata.
-+  { prefix: "/api/internal/codex-responses-ws", limit: 17 * 1024 * 1024, exactPath: true },
++  // The private WS bridge logs one 16 MiB client message and its terminal
++  // upstream response, with room for the internal JSON envelope.
++  { prefix: "/api/internal/codex-responses-ws", limit: 33 * 1024 * 1024, exactPath: true },
    {
      prefix: "/api/modality-bridge/video/extract",
      limit: MAX_BODY_BYTES_VIDEO_BRIDGE_BROKER,
@@ -2735,28 +2996,104 @@ index 30ca686..632ff40 100644
 +  assert.equal(await prepareProxyField(), undefined, "the next prepare can take a fresh lease");
 +});
 diff --git a/tests/unit/body-size-guard.test.ts b/tests/unit/body-size-guard.test.ts
-index 089b725..08153f3 100644
+index 089b725..e79f615 100644
 --- a/tests/unit/body-size-guard.test.ts
 +++ b/tests/unit/body-size-guard.test.ts
-@@ -28,6 +28,18 @@ test("body size guard uses maxBodySizeMb from settings for regular API routes",
+@@ -1,5 +1,9 @@
+ import test from "node:test";
+ import assert from "node:assert/strict";
++import "../_setup/isolateDataDir.ts";
++import { POST as handleBridgeRequest } from "../../src/app/api/internal/codex-responses-ws/route.ts";
++import { resetDbInstance } from "../../src/lib/db/core.ts";
++import { getCachedBodySizeSettings } from "../../src/lib/db/readCache.ts";
+ import * as bodySizeGuard from "../../src/shared/middleware/bodySizeGuard.ts";
+ import {
+   MAX_BODY_BYTES_AUDIO,
+@@ -15,6 +19,8 @@ import {
+ } from "../../src/shared/middleware/bodySizeGuard.ts";
+ import { requestBodyLimitMbToBytes } from "../../src/shared/constants/bodySize.ts";
+ 
++test.after(() => resetDbInstance());
++
+ test("body size guard public surface excludes the removed default MB helper", () => {
+   assert.equal(Object.hasOwn(bodySizeGuard, "getDefaultRequestBodyLimitMb"), false);
+   assert.equal(typeof bodySizeGuard.getBodySizeLimit, "function");
+@@ -28,6 +34,54 @@ test("body size guard uses maxBodySizeMb from settings for regular API routes",
    );
  });
  
-+test("native WS bridge admits a full 16 MiB input plus its prepare envelope only on the bridge route", () => {
++test("native WS history has an exact-path 33 MiB floor without changing other route limits", () => {
 +  const path = "/api/internal/codex-responses-ws";
 +  const settings = { maxBodySizeMb: 10 };
 +  const request = (bytes: number) =>
 +    new Request(`http://localhost${path}`, { headers: { "content-length": String(bytes) } });
-+  const full = request(16 * 1024 * 1024 + 8192);
++  const full = request(32 * 1024 * 1024 + 8192);
 +  const limit = getBodySizeLimit(path, settings);
++  assert.equal(limit, 33 * 1024 * 1024);
 +  assert.equal(checkBodySize(full, limit), null);
-+  assert.equal(checkBodySize(request(17 * 1024 * 1024 + 1), limit)?.status, 413);
++  assert.equal(checkBodySize(request(limit + 1), limit)?.status, 413);
 +  assert.equal(checkBodySize(full, getBodySizeLimit(`${path}-other`, settings))?.status, 413);
++  assert.equal(getBodySizeLimit(path, { maxBodySizeMb: 64 }), 64 * 1024 * 1024);
++});
++
++test("the private WS bridge rejects actual body bytes beyond its budget", async (t) => {
++  const path = "/api/internal/codex-responses-ws";
++  const settings = await getCachedBodySizeSettings().catch(() => undefined);
++  const limit = getBodySizeLimit(path, settings);
++  const previous = process.env.OMNIROUTE_WS_BRIDGE_SECRET;
++  const secret = "body-guard-test-bridge-secret";
++  process.env.OMNIROUTE_WS_BRIDGE_SECRET = secret;
++  t.after(() => {
++    if (previous === undefined) delete process.env.OMNIROUTE_WS_BRIDGE_SECRET;
++    else process.env.OMNIROUTE_WS_BRIDGE_SECRET = previous;
++  });
++  let remaining = limit + 1;
++  const chunk = new Uint8Array(1024 * 1024);
++  const request = new Request(`http://localhost${path}`, {
++    method: "POST",
++    headers: { "x-omniroute-ws-bridge-secret": secret, "content-length": "1" },
++    body: new ReadableStream({
++      pull(controller) {
++        if (remaining === 0) {
++          controller.close();
++          return;
++        }
++        const bytes = Math.min(chunk.length, remaining);
++        controller.enqueue(chunk.subarray(0, bytes));
++        remaining -= bytes;
++      },
++    }),
++    duplex: "half",
++  } as RequestInit & { duplex: "half" });
++  const rejection = await handleBridgeRequest(request);
++  assert.equal(rejection.status, 413);
++  assert.equal((await rejection.json()).error.code, "PAYLOAD_TOO_LARGE");
 +});
 +
  test("body size guard keeps dedicated upload limits as lower bounds", () => {
    assert.equal(
      getBodySizeLimit("/api/v1/responses", { maxBodySizeMb: 10 }),
+diff --git a/tests/unit/codex-account-catalog-routing.test.ts b/tests/unit/codex-account-catalog-routing.test.ts
+index cf646bd..227c832 100644
+--- a/tests/unit/codex-account-catalog-routing.test.ts
++++ b/tests/unit/codex-account-catalog-routing.test.ts
+@@ -234,10 +234,15 @@ test("Codex forced and API-key restricted selection cannot bypass the account in
+   assert.equal(selectedConnectionId(pinned), null);
+ });
+ 
+-test("the public catalog keeps the union of active Codex account inventories", async () => {
++test("the public catalog keeps the union of active Codex account inventories", async (t) => {
+   await resetStorage();
+   await seedTwoAccounts();
+   const catalog = await import("../../src/app/api/v1/models/catalog.ts");
++  const { aiHordeImageCatalog } = await import("../../open-sse/services/aihordeImageCatalog.ts");
++  // Anonymous Horde is also in the public catalog. Seed its snapshot so this
++  // Codex inventory test never waits for unrelated live image discovery.
++  aiHordeImageCatalog.replace([]);
++  t.after(() => aiHordeImageCatalog.clear());
+   catalog.__resetCatalogBuilderRunsForTest();
+   const response = await catalog.getUnifiedModelsResponse(
+     new Request("http://localhost/api/v1/models")
 diff --git a/tests/unit/codex-http-proxy-egress.test.ts b/tests/unit/codex-http-proxy-egress.test.ts
 new file mode 100644
 index 0000000..e75ea20
@@ -3507,14 +3844,15 @@ index 5b975fc..22f2a96 100644
              response: { ...body.response, model: "gpt-5.5" },
 diff --git a/tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs b/tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs
 new file mode 100644
-index 0000000..2aa74f5
+index 0000000..f6f26fa
 --- /dev/null
 +++ b/tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs
-@@ -0,0 +1,1209 @@
+@@ -0,0 +1,1484 @@
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import { EventEmitter } from "node:events";
 +import { createResponsesWsProxy } from "../../scripts/dev/responses-ws-proxy.mjs";
++import { checkBodySize, getBodySizeLimit } from "../../src/shared/middleware/bodySizeGuard.ts";
 +
 +const secret = "credential-user:credential-password@private-host";
 +const bodySecret = "private-prompt-body";
@@ -3542,17 +3880,23 @@ index 0000000..2aa74f5
 +  }
 +}
 +
++function maskedFrame(payload, opcode = 0x1, fin = true) {
++  const length = payload.length;
++  const maskOffset = length < 126 ? 2 : length <= 0xffff ? 4 : 10;
++  const frame = Buffer.allocUnsafe(maskOffset + 4 + length);
++  frame[0] = (fin ? 0x80 : 0) | opcode;
++  frame[1] = 0x80 | (maskOffset === 2 ? length : maskOffset === 4 ? 126 : 127);
++  if (maskOffset === 4) frame.writeUInt16BE(length, 2);
++  if (maskOffset === 10) frame.writeBigUInt64BE(BigInt(length), 2);
++  frame.writeUInt32BE(0x01020304, maskOffset);
++  for (let i = 0; i < length; i++) {
++    frame[maskOffset + 4 + i] = payload[i] ^ frame[maskOffset + (i % 4)];
++  }
++  return frame;
++}
++
 +function clientFrame(value) {
-+  const payload = Buffer.from(JSON.stringify(value));
-+  const header = payload.length < 126
-+    ? Buffer.from([0x81, 0x80 | payload.length])
-+    : payload.length <= 65535
-+      ? Buffer.from([0x81, 0xfe, payload.length >> 8, payload.length & 255])
-+      : Buffer.from([0x81, 0xff, 0, 0, 0, 0, 0, (payload.length >>> 16) & 255, (payload.length >>> 8) & 255, payload.length & 255]);
-+  const mask = Buffer.from([1, 2, 3, 4]);
-+  const encoded = Buffer.from(payload);
-+  for (let i = 0; i < encoded.length; i++) encoded[i] ^= mask[i % 4];
-+  return Buffer.concat([header, mask, encoded]);
++  return maskedFrame(Buffer.from(JSON.stringify(value)));
 +}
 +
 +function serverMessages(socket) {
@@ -3565,7 +3909,7 @@ index 0000000..2aa74f5
 +  });
 +}
 +
-+async function harness(t, { prepare, factory, log, maxBufferBytes, maxMessageBytes } = {}) {
++async function harness(t, { admit, prepare, factory, log, maxBufferBytes, maxMessageBytes } = {}) {
 +  const calls = [];
 +  const warnings = [];
 +  const originalWarn = console.warn;
@@ -3580,7 +3924,9 @@ index 0000000..2aa74f5
 +    destroy() { this.destroyed = true; this.emit("close"); },
 +  });
 +  t.after(() => socket.destroy());
-+  const fetchImpl = async (_url, options) => {
++  const fetchImpl = async (url, options) => {
++    const rejection = admit?.(url, options.body);
++    if (rejection) return rejection;
 +    const request = JSON.parse(options.body);
 +    calls.push(request);
 +    if (request.action === "prepare") return prepare ? prepare(request) : json(prepared);
@@ -3985,22 +4331,130 @@ index 0000000..2aa74f5
 +  assert.deepEqual(sent.slice(1), [first, second]);
 +});
 +
-+for (const [name, limits] of [
-+  ["wire", { maxBufferBytes: 80 }],
-+  ["advertised message", { maxMessageBytes: 80 }],
-+]) {
-+  test(`segmented frame enforces ${name} limit`, { timeout: 5000 }, async (t) => {
-+    const h = await harness(t, limits);
-+    const frame = clientFrame({ type: "test.event", data: "x".repeat(120) });
-+    for (let i = 0; i < frame.length && h.socket.writable; i++) {
++function assertClose1009(socket) {
++  assert.equal(socket.writable, false);
++  assert.deepEqual(serverMessages(socket), [], "no application text before Close 1009");
++  const close = socket.writes.find((frame) => Buffer.isBuffer(frame) && (frame[0] & 15) === 8);
++  assert.equal(close?.readUInt16BE(2), 1009);
++}
++
++test("segmented pending input enforces the separate wire backlog limit", { timeout: 5000 }, async (t) => {
++  const pending = deferred();
++  const h = await harness(t, { maxBufferBytes: 80, prepare: () => pending.promise });
++  h.send();
++  assert.equal(h.calls.filter((call) => call.action === "prepare").length, 1);
++  const frame = clientFrame({ type: "test.event", data: "x".repeat(120) });
++  for (let i = 0; i < frame.length && h.socket.writable; i++) {
++    h.socket.emit("data", frame.subarray(i, i + 1));
++  }
++  assertClose1009(h.socket);
++  pending.resolve(json(prepared));
++});
++
++test("the advertised byte limit admits fragmented UTF-8 exactly at the boundary", async (t) => {
++  const message = { type: "response.create", model: "gpt-test", input: "é🙂" };
++  const payload = Buffer.from(JSON.stringify(message));
++  const h = await harness(t, { maxBufferBytes: payload.length, maxMessageBytes: payload.length });
++  assert.match(h.socket.writes[0], new RegExp(`x-codex-websocket-max-message-bytes: ${payload.length}\\r\\n`, "i"));
++
++  const split = payload.indexOf(Buffer.from("🙂")) + 1;
++  const first = maskedFrame(payload.subarray(0, split), 0x1, false);
++  const empty = maskedFrame(Buffer.alloc(0), 0x0, false);
++  const ping = maskedFrame(Buffer.alloc(100), 0x9);
++  const final = maskedFrame(payload.subarray(split), 0x0);
++  h.socket.emit("data", Buffer.concat([first, empty, ping, final.subarray(0, 1)]));
++  assert.equal(h.calls.some((call) => call.action === "prepare"), false);
++  h.socket.emit("data", final.subarray(1));
++  assert.equal(h.calls.find((call) => call.action === "prepare")?.response.input, message.input);
++  assert.equal(h.socket.writes[1][0] & 15, 0xa, "interleaved ping is not part of the message");
++});
++
++for (const fragmented of [false, true]) {
++  test(`oversized ${fragmented ? "fragmented" : "single-frame"} message closes at its length header`, async (t) => {
++    const limit = 128;
++    const h = await harness(t, { maxMessageBytes: limit });
++    if (fragmented) h.socket.emit("data", maskedFrame(Buffer.alloc(100), 0x1, false));
++    const frame = maskedFrame(Buffer.alloc(fragmented ? 29 : limit + 1), fragmented ? 0x0 : 0x1);
++    const lengthHeaderBytes = fragmented ? 2 : 4;
++    for (let i = 0; i < lengthHeaderBytes; i++) {
 +      h.socket.emit("data", frame.subarray(i, i + 1));
 +    }
-+    assert.equal(h.socket.writable, false);
-+    assert.deepEqual(serverMessages(h.socket), [], "no failure text before Close 1009");
-+    const close = h.socket.writes.find((value) => Buffer.isBuffer(value) && (value[0] & 15) === 8);
-+    assert.equal(close.readUInt16BE(2), 1009);
++    assertClose1009(h.socket);
++    assert.equal(h.calls.some((call) => call.action === "prepare"), false);
 +  });
 +}
++
++test("a full 16 MiB message and 10 MiB terminal output fit the private history budget", { timeout: 5000 }, async (t) => {
++  const mib = 1024 * 1024;
++  let upstream;
++  let sends = 0;
++  const rejectedSizes = [];
++  const h = await harness(t, {
++    admit(url, body) {
++      const bytes = Buffer.byteLength(body);
++      const request = new Request(url, { headers: { "content-length": String(bytes) } });
++      const rejection = checkBodySize(request, getBodySizeLimit(url.pathname, { maxBodySizeMb: 10 }));
++      if (rejection) rejectedSizes.push(bytes);
++      return rejection;
++    },
++    factory: async () => (upstream = { send() { sends++; }, close() {} }),
++  });
++  const empty = { type: "response.create", model: "gpt-test", input: "" };
++  const input = "x".repeat(16 * mib - Buffer.byteLength(JSON.stringify(empty)));
++  const frame = clientFrame({ ...empty, input });
++  assert.equal(frame.readBigUInt64BE(2), BigInt(16 * mib));
++  for (let i = 0; i < frame.length; i += 64 * 1024) {
++    h.socket.emit("data", frame.subarray(i, i + 64 * 1024));
++  }
++  await waitFor(() => sends === 1 || !h.socket.writable, "full-size create");
++  assert.equal(sends, 1);
++  assert.equal(h.calls.find((call) => call.action === "prepare")?.response.input.length, input.length);
++
++  const usage = { input_tokens: 29, output_tokens: 42 };
++  upstream.onmessage({ data: JSON.stringify({
++    type: "response.completed",
++    response: { id: "large-response", status: "completed", output: "y".repeat(10 * mib), usage },
++  }) });
++  const [history] = h.calls.filter((call) => call.action === "log");
++  assert.ok(history, "history POST passes the real route byte budget");
++  assert.deepEqual(rejectedSizes, []);
++  assert.equal(history.clientRequest.input.length, input.length);
++  assert.equal(history.terminalMessage.response.output.length, 10 * mib);
++  assert.deepEqual(history.terminalMessage.response.usage, usage);
++  assert.equal(Object.hasOwn(history, "responseBody"), false);
++});
++
++test("history admission 413 preserves usage with an explicit output omission", async (t) => {
++  let upstream;
++  let sends = 0;
++  let attempts = 0;
++  const h = await harness(t, {
++    factory: async () => (upstream = { send() { sends++; }, close() {} }),
++    log: () => (++attempts === 1 ? json({}, 413) : json({ ok: true })),
++  });
++  h.send();
++  await waitFor(() => sends === 1, "initial create");
++  const terminal = {
++    type: "response.completed",
++    response: {
++      id: "response-with-large-output",
++      status: "completed",
++      output: "full output",
++      usage: { input_tokens: 29, output_tokens: 42 },
++    },
++  };
++  upstream.onmessage({ data: JSON.stringify(terminal) });
++  await waitFor(() => attempts === 2, "bounded history retry");
++  const [full, compact] = h.calls.filter((call) => call.action === "log");
++  assert.deepEqual(full.terminalMessage, terminal);
++  assert.deepEqual(compact.terminalMessage.response.usage, terminal.response.usage);
++  assert.equal(compact.terminalMessage.response.reason, "history_payload_too_large");
++  assert.equal(compact.terminalMessage.response._omniroute_truncated, true);
++  assert.equal(Object.hasOwn(compact.terminalMessage.response, "output"), false);
++  assert.deepEqual(compact.clientRequest, full.clientRequest);
++  assert.deepEqual(serverMessages(h.socket), [terminal], "only history detail is truncated");
++  assert.deepEqual(h.warnings, []);
++});
 +
 +test("an established upstream receives an application frame before a same-read Close", { timeout: 5000 }, async (t) => {
 +  const events = [];
@@ -4188,8 +4642,14 @@ index 0000000..2aa74f5
 +    assert.deepEqual(serverMessages(h.socket), [terminal]);
 +    assert.equal(h.socket.writable, false);
 +  });
++}
 +
-+  test(`${type} with interrupted status succeeds without blocking the next turn`, async (t) => {
++for (const [type, ackOrder] of [
++  ["response.incomplete", "before"],
++  ["response.incomplete", "after"],
++  ["response.done", null],
++]) {
++  test(`${type} with interrupted reason permits a chained turn (${ackOrder ? `ack ${ackOrder} terminal` : "legacy snapshot"})`, async (t) => {
 +    const sent = [];
 +    let connects = 0;
 +    const upstream = { send(data) { sent.push(JSON.parse(data)); }, close() {} };
@@ -4199,25 +4659,55 @@ index 0000000..2aa74f5
 +    });
 +    h.send({ input: "interrupt this turn" });
 +    await waitFor(() => sent.length === 1, "first create");
++    const id = "resp-interrupted";
++    const created = { type: "response.created", response: { id } };
++    const interrupt = { type: "response.interrupt", response_id: id, mode: "discard_partial_items" };
++    const accepted = { type: "response.interrupt.accepted", response_id: id };
++    const expected = [];
++    const emit = (event) => {
++      expected.push(event);
++      upstream.onmessage({ data: JSON.stringify(event) });
++    };
++    if (ackOrder) {
++      emit(created);
++      h.socket.emit("data", clientFrame(interrupt));
++      await waitFor(() => sent.length === 2, "forwarded interrupt");
++      assert.deepEqual(sent[1], interrupt);
++    }
++    if (ackOrder === "before") {
++      emit(accepted);
++      h.send({ input: "too soon" });
++      await waitFor(() => serverMessages(h.socket).length === 3, "overlap result");
++      const rejection = serverMessages(h.socket).at(-1);
++      assert.equal(rejection.status, 409);
++      assert.equal(rejection.error?.code, "response_in_progress");
++      assert.equal(sent.length, 2);
++      assert.equal(h.calls.some((c) => c.action === "log"), false);
++      expected.push(rejection);
++    }
 +    const interrupted = {
 +      type,
-+      response: { id: "resp-interrupted", status: "incomplete", incomplete_details: { reason: "interrupted" } },
++      response: { id, status: "incomplete", incomplete_details: { reason: "interrupted" } },
 +    };
-+    upstream.onmessage({ data: JSON.stringify(interrupted) });
-+    h.send({ input: "next turn" });
-+    await waitFor(() => sent.length === 2, "next create on the same socket");
++    emit(interrupted);
++    // The client waits for both; the bridge relays them in upstream order.
++    if (ackOrder === "after") emit(accepted);
++    h.send({ previous_response_id: id, input: "next turn" });
++    await waitFor(() => sent.length === (ackOrder ? 3 : 2), "next create on the same socket");
 +    const completed = { type: "response.completed", response: { id: "resp-next", status: "completed" } };
-+    upstream.onmessage({ data: JSON.stringify(completed) });
++    emit(completed);
 +    upstream.onclose({ code: 1011, reason: "keepalive ping timeout" });
 +
 +    assert.equal(connects, 1);
-+    assert.deepEqual(sent.map((m) => m.input), ["interrupt this turn", "next turn"]);
-+    assert.deepEqual(serverMessages(h.socket), [interrupted, completed]);
++    assert.deepEqual(
++      sent.filter((m) => m.type === "response.create").map((m) => [m.input, m.previous_response_id]),
++      [["interrupt this turn", undefined], ["next turn", id]]
++    );
++    assert.deepEqual(serverMessages(h.socket), expected);
 +    const logs = h.calls.filter((c) => c.action === "log");
 +    assert.deepEqual(logs.map((c) => [c.status, c.success, c.errorCode, c.errorMessage]), [
 +      [200, true, null, null], [200, true, null, null],
 +    ]);
-+    assert.deepEqual(logs.map((c) => c.responseBody), [interrupted.response, completed.response]);
 +    assert.deepEqual(logs.map((c) => c.terminalMessage), [interrupted, completed]);
 +  });
 +}
@@ -4227,7 +4717,10 @@ index 0000000..2aa74f5
 +  ["proxy", { proxy: "http://other-proxy.invalid" }],
 +  ["browser", { browser: "chrome_123" }],
 +  ["OS", { os: "linux" }],
-+  ["header value", { headers: { authorization: "Bearer other", "x-test": "value" } }],
++  ["authorization", { headers: { authorization: "Bearer other" } }],
++  ["workspace account", { headers: { "chatgpt-account-id": "other-workspace" } }],
++  ["account routing override", { headers: { "x-openai-account-routing-override": "us_cr" } }],
++  ["custom header value", { headers: { "x-test": "other-value" } }],
 +]) {
 +  for (const chained of [false, true]) {
 +    test(`changed ${name} ${chained ? "rejects a chained request" : "opens a fresh socket for full input"} on the same lease`, { timeout: 5000 }, async (t) => {
@@ -4238,8 +4731,14 @@ index 0000000..2aa74f5
 +          prepares++;
 +          return json({
 +            ...prepared,
-+            headers: { authorization: `Bearer ${secret}`, "x-test": "value" },
-+            ...(prepares === 2 ? change : {}),
++            headers: {
++              ...prepared.headers,
++              "chatgpt-account-id": "workspace",
++              "x-openai-account-routing-override": "us",
++              "x-test": "value",
++              ...(prepares === 2 ? change.headers : {}),
++            },
++            ...(prepares === 2 && !change.headers ? change : {}),
 +            response: { ...request.response, prompt_cache_key: "prepared-cache" },
 +          });
 +        },
@@ -4305,6 +4804,85 @@ index 0000000..2aa74f5
 +  await waitFor(() => upstreams[0].sent.length === 2, "chained create on reused socket");
 +  assert.equal(upstreams.length, 1);
 +  assert.equal(upstreams[0].sent[1].previous_response_id, "resp-first");
++  assert.equal(h.calls.filter((c) => c.action === "prepare")[1].existingLeaseId, prepared.leaseId);
++  assert.equal(h.calls.filter((c) => c.action === "release").length, 0);
++});
++
++test("fresh Codex turn metadata reaches chained creates without reopening the upgrade", { timeout: 5000 }, async (t) => {
++  const {
++    applyCodexClientIdentityHeaders,
++    applyCodexClientMetadata,
++    withCodexFingerprintCredentials,
++  } = await import("../../open-sse/config/codexIdentity.ts");
++  const metadataHeader = "x-codex-turn-metadata";
++  const credentials = {
++    accessToken: "oauth-token",
++    connectionId: prepared.connectionId,
++    providerSpecificData: { codexFingerprintMode: "session" },
++  };
++  const clientHeaders = { "session-id": "client-session" };
++  const preparedHeaders = [];
++  const preparedTurnIds = [];
++  const upstreams = [];
++  const h = await harness(t, {
++    prepare: ({ response }) => {
++      // The route runs this same convergence on each create. Its upgrade
++      // metadata gets a fresh UUID even when the account and route stay fixed.
++      const { providerSpecificData: { codexClientIdentity: identity } } =
++        withCodexFingerprintCredentials(credentials, clientHeaders, response);
++      const headers = { ...prepared.headers };
++      applyCodexClientIdentityHeaders(headers, identity);
++      applyCodexClientMetadata(response, identity);
++      preparedHeaders.push(headers[metadataHeader]);
++      preparedTurnIds.push(identity.turnId);
++      return json({ ...prepared, headers, response });
++    },
++    factory: async (_url, { headers }) => {
++      const upstream = {
++        upgradeTurnMetadata: headers[metadataHeader],
++        sent: [],
++        send(frame) { this.sent.push(JSON.parse(frame)); },
++        close() {},
++      };
++      upstreams.push(upstream);
++      return upstream;
++    },
++  });
++  h.send({
++    client_metadata: {
++      [metadataHeader]: JSON.stringify({ request_kind: "turn", sandbox_mode: "read-only" }),
++    },
++  });
++  await waitFor(() => upstreams[0]?.sent.length === 1, "first create");
++  upstreams[0].onmessage({
++    data: JSON.stringify({ type: "response.completed", response: { id: "resp-first", status: "completed" } }),
++  });
++  await waitFor(() => h.calls.some((c) => c.action === "log"), "first history");
++  h.send({
++    previous_response_id: "resp-first",
++    client_metadata: {
++      "x-codex-turn-state": "sticky-turn-state",
++      "x-codex-ws-stream-request-start-ms": "100",
++    },
++  });
++  await waitFor(() => upstreams[0].sent.length === 2 || !h.socket.writable, "chained create");
++
++  assert.equal(upstreams.length, 1);
++  const [first, second] = upstreams[0].sent;
++  const [firstTurnId, secondTurnId] = preparedTurnIds;
++  const [firstHeader, secondHeader] = preparedHeaders;
++  assert.notEqual(firstTurnId, secondTurnId);
++  assert.notEqual(firstHeader, secondHeader);
++  assert.equal(upstreams[0].upgradeTurnMetadata, firstHeader);
++  const firstWire = JSON.parse(first.client_metadata[metadataHeader]);
++  assert.equal(firstWire.turn_id, firstTurnId);
++  assert.equal(firstWire.request_kind, "turn");
++  assert.equal(firstWire.sandbox_mode, "read-only");
++  assert.equal(second.previous_response_id, "resp-first");
++  assert.equal(second.client_metadata[metadataHeader], secondHeader);
++  assert.equal(JSON.parse(secondHeader).turn_id, secondTurnId);
++  assert.equal(second.client_metadata["x-codex-turn-state"], "sticky-turn-state");
++  assert.equal(second.client_metadata["x-codex-ws-stream-request-start-ms"], "100");
 +  assert.equal(h.calls.filter((c) => c.action === "prepare")[1].existingLeaseId, prepared.leaseId);
 +  assert.equal(h.calls.filter((c) => c.action === "release").length, 0);
 +});
@@ -4484,9 +5062,13 @@ index 0000000..2aa74f5
 +  });
 +}
 +
-+for (const firstPhase of ["prepare", "connect"]) {
-+  for (const lastPhase of firstPhase === "prepare" ? ["prepare", "connect"] : ["connect"]) {
-+    test(`exhausted proxy egress (${firstPhase} → ${lastPhase}) releases the binding but keeps downstream reusable`, async (t) => {
++for (const [firstPhase, lastPhase] of [
++  ["prepare", "prepare"],
++  ["prepare", "connect"],
++  ["connect", "connect"],
++]) {
++  for (const chainedRecovery of [false, true]) {
++    test(`exhausted proxy egress (${firstPhase} → ${lastPhase}) ${chainedRecovery ? "rejects a retired continuation" : "recovers with full input"}`, async (t) => {
 +      t.mock.timers.enable({ apis: ["setTimeout"] });
 +      const upstreams = [];
 +      let failedPrepares = 0;
@@ -4500,7 +5082,7 @@ index 0000000..2aa74f5
 +            }
 +            return json({ ...prepared, proxy: configuredProxy, response });
 +          }
-+          const leaseId = response.input === "recover" ? "fresh-lease" : prepared.leaseId;
++          const leaseId = response.input === "initial" ? prepared.leaseId : "fresh-lease";
 +          return json({ ...prepared, leaseId, response });
 +        },
 +        factory: async (_url, { proxy }) => {
@@ -4567,14 +5149,44 @@ index 0000000..2aa74f5
 +        Array(failedPrepares).fill(prepared.leaseId)
 +      );
 +
-+      h.send({ input: "recover" });
++      if (chainedRecovery) {
++        h.send({ previous_response_id: initial.response.id, input: "new items only" });
++        await flushBridge();
++        assert.equal(h.socket.writable, false);
++        const close = h.socket.writes.at(-1);
++        assert.equal(close[0] & 15, 8);
++        assert.equal(close.readUInt16BE(2), 1011);
++        assert.equal(close.subarray(4).toString(), "upstream_closed");
++        assert.equal(upstreams.length, 1);
++        assert.equal(h.calls.filter((c) => c.action === "prepare").length, 1 + failedPrepares);
++        assert.equal(h.calls.filter((c) => c.action === "release").length, 1);
++        assert.deepEqual(h.calls.filter((c) => c.action === "log").map((c) => c.success), [true, false]);
++        assert.deepEqual(serverMessages(h.socket), [initial, failure]);
++        return;
++      }
++
++      const fullInput = [
++        { role: "user", content: "initial" },
++        { role: "assistant", content: "previous answer" },
++        { role: "user", content: "recover" },
++      ];
++      h.send({ input: fullInput });
 +      await flushBridge();
 +      assert.equal(h.calls.filter((c) => c.action === "prepare").at(-1).existingLeaseId, undefined);
-+      assert.deepEqual(upstreams[1].sent.map((m) => m.input), ["recover"]);
++      assert.deepEqual(upstreams[1].sent, [{ type: "response.create", model: "gpt-test", input: fullInput }]);
 +      const recovered = complete(upstreams[1], "recovered-response");
-+      assert.deepEqual(serverMessages(h.socket), [initial, failure, recovered]);
++      h.send({ input: "new items", previous_response_id: recovered.response.id });
++      await flushBridge();
++      assert.equal(h.calls.filter((c) => c.action === "prepare").at(-1).existingLeaseId, "fresh-lease");
++      assert.equal(upstreams.length, 2);
++      assert.deepEqual(upstreams[1].sent.at(-1), {
++        type: "response.create", model: "gpt-test", input: "new items",
++        previous_response_id: recovered.response.id,
++      });
++      const chained = complete(upstreams[1], "chained-response");
++      assert.deepEqual(serverMessages(h.socket), [initial, failure, recovered, chained]);
 +      const logs = h.calls.filter((c) => c.action === "log");
-+      assert.deepEqual(logs.map((c) => c.success), [true, false, true]);
++      assert.deepEqual(logs.map((c) => c.success), [true, false, true, true]);
 +      assert.ok(logs.every((c) => c.sessionId === log.sessionId));
 +    });
 +  }
@@ -4721,10 +5333,18 @@ index 0000000..2aa74f5
 +  });
 +}
 diff --git a/tests/unit/responses-ws-proxy-multi-turn-history.test.ts b/tests/unit/responses-ws-proxy-multi-turn-history.test.ts
-index c7985a6..d3c9151 100644
+index c7985a6..6c298e7 100644
 --- a/tests/unit/responses-ws-proxy-multi-turn-history.test.ts
 +++ b/tests/unit/responses-ws-proxy-multi-turn-history.test.ts
-@@ -115,6 +115,7 @@ test("#7388: a reused Responses WebSocket connection logs both of two logical tu
+@@ -23,6 +23,7 @@ process.env.DATA_DIR = testDataDir;
+ // Load database consumers only after selecting this test's isolated DATA_DIR.
+ const core = await import("../../src/lib/db/core.ts");
+ const { getCallLogs } = await import("../../src/lib/usage/callLogs.ts");
++const { getUsageHistory } = await import("../../src/lib/usage/usageHistory.ts");
+ const { persistResponsesWsCallHistory } = await import(
+   "../../src/app/api/internal/codex-responses-ws/history.ts"
+ );
+@@ -115,6 +116,7 @@ test("#7388: a reused Responses WebSocket connection logs both of two logical tu
              upstreamUrl: "wss://chatgpt.com/backend-api/codex/responses",
              headers: { Authorization: "Bearer upstream-token" },
              connectionId: "conn_1",
@@ -4732,6 +5352,18 @@ index c7985a6..d3c9151 100644
              provider: "codex",
              account: "codex@example.com",
              model: "gpt-5.4-mini",
+@@ -321,6 +323,11 @@ test("#7388: a reused Responses WebSocket connection logs both of two logical tu
+     assert.ok(second);
+     assert.equal(first.tokens.out, 20);
+     assert.equal(second.tokens.out, 40);
++    const usage = await getUsageHistory({ provider: "codex", model: "gpt-5.4-mini" });
++    assert.deepEqual(
++      usage.map(({ tokens }) => [tokens.input, tokens.output]),
++      [[10, 20], [20, 40]]
++    );
+     assert.equal(typeof logRequests[0].firstOutputMs, "number");
+     assert.equal(first.ttft, logRequests[0].firstOutputMs);
+     assert.equal(logRequests[1].firstOutputMs, null);
 diff --git a/tests/unit/responses-ws-proxy-turn-timing.test.mjs b/tests/unit/responses-ws-proxy-turn-timing.test.mjs
 index de94a9f..3ac09f0 100644
 --- a/tests/unit/responses-ws-proxy-turn-timing.test.mjs
@@ -4745,9 +5377,20 @@ index de94a9f..3ac09f0 100644
            model: "gpt-5.5",
            response: { ...body.response, model: "gpt-5.5", stream: undefined },
 diff --git a/tests/unit/responses-ws-proxy.test.mjs b/tests/unit/responses-ws-proxy.test.mjs
-index 5ca168c..d9367fa 100644
+index 5ca168c..2fe6692 100644
 --- a/tests/unit/responses-ws-proxy.test.mjs
 +++ b/tests/unit/responses-ws-proxy.test.mjs
+@@ -196,8 +196,8 @@ test("responses ws proxy prepares and forwards OpenAI Responses websocket events
+   assert.equal(logRequest.model, "gpt-5.5");
+   assert.equal(logRequest.requestedModel, "gpt-5.5");
+   assert.equal(logRequest.clientRequest.model, "gpt-5.5");
+-  assert.equal(logRequest.responseBody.usage.input_tokens, 29);
+-  assert.equal(logRequest.responseBody.usage.output_tokens, 42);
++  assert.equal(logRequest.terminalMessage.response.usage.input_tokens, 29);
++  assert.equal(logRequest.terminalMessage.response.usage.output_tokens, 42);
+   assert.equal(logRequest.terminalMessage.type, "response.completed");
+ 
+   ws.close();
 @@ -315,6 +315,8 @@ test("responses ws proxy serializes client frames while upstream prepare is pend
              ok: true,
              upstreamUrl: "wss://chatgpt.com/backend-api/codex/responses",

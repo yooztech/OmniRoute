@@ -5,7 +5,7 @@
 `https://github.com/yooztech/OmniRoute`。
 
 当前 `config.json` 固定官方 `v3.8.53` / `191dce8d534ceb56c28a08e71381284a9a87838f`，
-下游 revision 为 `7`，镜像名为 `ghcr.io/yooztech/omniroute`。
+下游 revision 固定为 `6`，镜像名为 `ghcr.io/yooztech/omniroute`。
 `patches/series` 按顺序包含六个补丁：
 
 - `0001`：开启连接的“禁用此连接的冷却”后，普通瞬时 Codex／Spark 429 不新增
@@ -46,8 +46,10 @@
   下游关闭确认无需等待。下游协议关闭码不会妨碍上游清理；下游关闭后跳过尚未发起的握手，
   若握手已在进行，则关闭迟到的 socket，不发送请求帧。
   TCP 分段到达的大帧按已收到的数据扩容，不按声明长度一次分配；保留消息和排队字节上限。
-  恢复会话时，内部 `prepare` 只传一份输入；该接口为 16 MiB 的 WS 消息预留 1 MiB 封装空间，
-  不提高 WS 消息或其他 API 的上限。
+  WS 的 16 MiB 消息限额按有效载荷计算，不把帧头算作输入。内部 `prepare` 只传一份输入，
+  `log` 只传一份终止响应。仅内部桥接口默认允许 33 MiB，给输入、响应和封装各留空间；
+  不提高 WS 或其他 API 限额。历史记录过大被 413 拒绝时，仅重发带省略标记和用量的日志，
+  不重发模型请求。
   容器日志区分 `prepare`、`connect`、同步 `send`、异步 `upstream` 和 `history`，
   只输出受控的诊断字段。`history` 反映桥接请求失败，不代表 SQLite 已确认落盘。
   上游握手遇到 `Connect → unexpected EOF`，或返回的 socket 已不可用时，
@@ -55,9 +57,9 @@
   使用代理时，明确的出口故障不写 Codex 账号冷却。可以确认尚未提交的请求固定等待 3 秒，
   沿原出口最多重试一次；仍失败时，WS 桥接器用 `response.failed` 结束本轮，不关闭客户端
   连接，也不要求客户端切到 SSE。请求已提交且执行状态不明时不重放。
-  空闲上游断开时立即关闭下游、释放租约，不给已完成的请求补记失败。握手参数改变时，
-  完整输入可在同一租约上另建上游连接；若携带旧 `previous_response_id`，
-  则关闭下游，让客户端重建完整输入，不把旧增量转发到新连接。
+  空闲上游断开时立即关闭下游、释放租约，不给已完成的请求补记失败。每轮更新的
+  `x-codex-turn-metadata` 不触发重连；账号、授权、路由等握手参数变更仍不复用旧 socket。
+  上游被替换或因代理故障退役后，旧链增量不转发，交由客户端在新连接上重建输入。
   首帧明确拒绝请求且没有生成证据时，允许客户端修正请求并在原连接重试；
   网关不代为重发。`response.incomplete` 结束本轮，`interrupted` 不计入失败。
   握手前确定 WS 不可用时返回 HTTP 426；仅在读取模型后才能判定的 HTTP-only 路由，
@@ -162,12 +164,12 @@ GitHub Actions 仅在镜像发布 job 授予 `contents: read` 与 `packages: wri
 首次发布后还应检查 GHCR package 的可见性和仓库访问权限，不能假定镜像自动公开。
 官方 Dockerfile 的基础镜像仍可能来自公共镜像仓库；GHCR 登录不保证消除其拉取限流。
 
-镜像版本标签为 `3.8.53-fork.7` 和
-`sha-191dce8d534c-fork.7`（随配置中的版本、commit、revision 更新），不发布 `latest`。
-同时发布 `3.8.53-fork.7-<工具仓库HEAD前12位>` 来源标签；OCI revision label 记录工具仓库完整 HEAD，
+镜像版本标签为 `3.8.53-fork.6` 和
+`sha-191dce8d534c-fork.6`（随配置中的版本、commit、revision 更新），不发布 `latest`。
+同时发布 `3.8.53-fork.6-<工具仓库HEAD前12位>` 来源标签；OCI revision label 记录工具仓库完整 HEAD，
 额外 label 记录官方 SHA、tag 和补丁序列。应从已提交的工具和补丁构建，避免未提交内容缺少来源记录。
 同一配置的版本标签可以被再次构建覆盖，因此部署时应锁定发布所得 digest，
-并保留构建来源元数据。修改补丁或发布工具后应提升 revision，避免把不同内容当成同一版本。
+并保留构建来源元数据。维护当前 `0006` 补丁时覆盖 `fork.6`，不递增 fork 版本。
 多架构推送的目标为 `linux/amd64,linux/arm64`；不要把本地单平台构建当作多架构发布验证。
 
 `.github/workflows/downstream-image.yml` 在 main 上的 downstream 文件或本工作流变更时运行，
