@@ -16,28 +16,557 @@ replaying the request or synthesizing a model failure on the wire.
 Process downstream Close without waiting on prepare or connect; release late
 grants and close late sockets. Bound segmented input buffering and classify
 transport failures without returning native exceptions to clients.
----
- scripts/dev/responses-ws-proxy.mjs                 | 1058 ++++++++++++++------
- src/app/api/internal/codex-responses-ws/route.ts   |  179 ++--
- src/sse/services/auth.ts                           |   19 +-
- src/sse/services/codexWsLease.ts                   |   17 +-
- src/sse/services/credentialSelectionOptions.ts     |    2 +
- tests/unit/codex-responses-ws-custom-tools.test.ts |   29 +-
- tests/unit/codex-ws-lease-contract.test.ts         |  218 +++-
- .../unit/codex-ws-policy-enforcement-6564.test.ts  |  139 ++-
- .../responses-ws-proxy-compression-parity.test.ts  |    1 +
- .../responses-ws-proxy-error-sanitization.test.mjs |    1 +
- ...sponses-ws-proxy-lifecycle-diagnostics.test.mjs |  992 ++++++++++++++++++
- .../responses-ws-proxy-multi-turn-history.test.ts  |    1 +
- tests/unit/responses-ws-proxy-turn-timing.test.mjs |    1 +
- tests/unit/responses-ws-proxy.test.mjs             |   46 +-
- 14 files changed, 2281 insertions(+), 422 deletions(-)
 
+Keep classified Codex egress failures separate from account health. Retry safe
+pre-submission failures once after three seconds; report exhausted WS turns
+without closing the client transport.
+---
+ open-sse/executors/dispatchPin.ts                  |    3 
+ .../handlers/chatCore/nonStreamingProviderLeg.ts   |   31 -
+ open-sse/handlers/chatCore/nonStreamingResponse.ts |    3 
+ open-sse/handlers/chatCore/streamErrorResult.ts    |   19 
+ open-sse/handlers/chatCore/streamingResponse.ts    |   56 +
+ open-sse/services/combo/comboPredicates.ts         |    2 
+ open-sse/utils/codexProxyEgress.ts                 |   40 +
+ open-sse/utils/proxyFetch.ts                       |   63 +
+ open-sse/utils/publicErrorIdentifiers.ts           |    1 
+ scripts/dev/responses-ws-proxy.mjs                 | 1169 ++++++++++++++------
+ src/app/api/internal/codex-responses-ws/route.ts   |  200 ++-
+ src/sse/handlers/chat.ts                           |    4 
+ src/sse/handlers/chat/responsePolicies.ts          |   11 
+ src/sse/handlers/chatHelpers.ts                    |   18 
+ src/sse/handlers/chatPredicates.ts                 |    6 
+ src/sse/services/auth.ts                           |   19 
+ src/sse/services/codexWsLease.ts                   |   17 
+ src/sse/services/credentialSelectionOptions.ts     |    2 
+ tests/unit/14531-codex-ws-registry-proxy.test.ts   |   28 
+ tests/unit/codex-http-proxy-egress.test.ts         |  233 ++++
+ tests/unit/codex-responses-ws-custom-tools.test.ts |   29 
+ tests/unit/codex-ws-lease-contract.test.ts         |  218 +++-
+ .../unit/codex-ws-policy-enforcement-6564.test.ts  |  139 ++
+ .../responses-ws-proxy-compression-parity.test.ts  |    1 
+ .../responses-ws-proxy-error-sanitization.test.mjs |    1 
+ ...sponses-ws-proxy-lifecycle-diagnostics.test.mjs | 1192 ++++++++++++++++++++
+ .../responses-ws-proxy-multi-turn-history.test.ts  |    1 
+ tests/unit/responses-ws-proxy-turn-timing.test.mjs |    1 
+ tests/unit/responses-ws-proxy.test.mjs             |   46 +
+ 29 files changed, 3067 insertions(+), 486 deletions(-)
+
+diff --git a/open-sse/executors/dispatchPin.ts b/open-sse/executors/dispatchPin.ts
+index f719600..b49778b 100644
+--- a/open-sse/executors/dispatchPin.ts
++++ b/open-sse/executors/dispatchPin.ts
+@@ -6,6 +6,7 @@ import {
+ import { getProviderValidationGuard } from "@/shared/network/outboundUrlGuardPolicy";
+ import { getGuardedDispatcher } from "../utils/connectGuardDispatcher.ts";
+ import {
++  fetchCodexHttpDispatch,
+   hasAmbientProxyContext,
+   isDirectFetchContext,
+   isTlsFingerprintActive,
+@@ -105,7 +106,7 @@ function dispatchOnce(
+     isSelfHostedChatProvider(provider) ||
+     !canGuardDirectConnection(provider, url)
+   ) {
+-    return fetch(url, init);
++    return provider === "codex" ? fetchCodexHttpDispatch(url, init) : fetch(url, init);
+   }
+   return fetch(url, { ...init, dispatcher: getGuardedDispatcher(guard) } as RequestInit);
+ }
+diff --git a/open-sse/handlers/chatCore/nonStreamingProviderLeg.ts b/open-sse/handlers/chatCore/nonStreamingProviderLeg.ts
+index d260a02..8acd399 100644
+--- a/open-sse/handlers/chatCore/nonStreamingProviderLeg.ts
++++ b/open-sse/handlers/chatCore/nonStreamingProviderLeg.ts
+@@ -28,6 +28,8 @@ import { restoreNonStreamingToolNames } from "./passthroughToolNames.ts";
+ import { extractUsageFromResponse } from "../usageExtractor.ts";
+ import { sanitizeUsagePayloadForRequest } from "../../utils/usageTracking.ts";
+ import { createErrorResult, formatProviderError } from "../../utils/error.ts";
++import { isCodexProxyEgressError } from "../../utils/codexProxyEgress.ts";
++import { createCodexProxyEgressResult } from "./streamErrorResult.ts";
+ import { isLocalStreamLifecycleError } from "@/shared/utils/circuitBreaker";
+ import { ANTIGRAVITY_PRE_RESPONSE_TIMEOUT_CODE } from "../../config/constants.ts";
+ import { unwrapClinepassEnvelope } from "../../utils/clinepassEnvelope.ts";
+@@ -524,6 +526,8 @@ export async function runNonStreamingProviderLeg(
+     // isLocalStreamLifecycleError before this leg took over the first send; mirror it.
+     const isRequestAborted = isLocalStreamLifecycleError(error);
+     upstreamHttpSelection = isRequestAborted ? null : rejection.selection;
++    const proxyEgressFailure =
++      !isRequestAborted && isCodexProxyEgressError(error) ? createCodexProxyEgressResult() : null;
+     const failureStatus = isRequestAborted
+       ? 499
+       : error instanceof Error && error.name === "TimeoutError"
+@@ -532,11 +536,6 @@ export async function runNonStreamingProviderLeg(
+     // A client abort is not a provider failure: formatProviderError would stamp the raw
+     // upstream text as `[499]: <reason>`, leaking it to the client. chatCore has always
+     // normalized this to the fixed "Request aborted".
+-    const failureMessage = isRequestAborted
+-      ? "Request aborted"
+-      : error instanceof Error
+-        ? formatProviderError(error, provider, currentModel, failureStatus)
+-        : "Provider request failed";
+     // The old non-streaming path reduced every TimeoutError to a bare 504.
+     // Preserve only the explicit Antigravity pre-response marker, not arbitrary
+     // upstream 504s: the outer account router needs the original failure type.
+@@ -557,14 +556,20 @@ export async function runNonStreamingProviderLeg(
+       connectionId,
+       model: currentModel,
+     });
+-    const errorResult = legError(
+-      failureStatus,
+-      failureMessage,
+-      error,
+-      null,
+-      preResponseTimeout ? ANTIGRAVITY_PRE_RESPONSE_TIMEOUT_CODE : undefined,
+-      preResponseTimeout ? "upstream_timeout" : undefined
+-    );
++    const errorResult = proxyEgressFailure
++      ? { ...proxyEgressFailure, originalError: error }
++      : legError(
++          failureStatus,
++          isRequestAborted
++            ? "Request aborted"
++            : error instanceof Error
++              ? formatProviderError(error, provider, currentModel, failureStatus)
++              : "Provider request failed",
++          error,
++          null,
++          preResponseTimeout ? ANTIGRAVITY_PRE_RESPONSE_TIMEOUT_CODE : undefined,
++          preResponseTimeout ? "upstream_timeout" : undefined
++        );
+     return {
+       kind: "error",
+       upstreamHttpSelection,
+diff --git a/open-sse/handlers/chatCore/nonStreamingResponse.ts b/open-sse/handlers/chatCore/nonStreamingResponse.ts
+index b6b2a72..b0bc19f 100644
+--- a/open-sse/handlers/chatCore/nonStreamingResponse.ts
++++ b/open-sse/handlers/chatCore/nonStreamingResponse.ts
+@@ -45,6 +45,7 @@ export {
+ 
+ import { HTTP_STATUS } from "../../config/constants.ts";
+ import { buildMalformedResponseDiagnostic } from "../../utils/responseShapeDiagnostic.ts";
++import { isCodexProxyEgressResponse } from "../../utils/codexProxyEgress.ts";
+ 
+ import { lockModel } from "../../services/accountFallback.ts";
+ 
+@@ -393,7 +394,7 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
+         "";
+       const errHeaders = err?.upstreamHeaders || err?.response?.headers;
+       const errUpstreamBody = err?.upstreamErrorBody;
+-      if (err) {
++      if (err && !isCodexProxyEgressResponse(err.response)) {
+         await applyProviderFailureClassification({
+           statusCode: err.status,
+           message: errMessage,
+diff --git a/open-sse/handlers/chatCore/streamErrorResult.ts b/open-sse/handlers/chatCore/streamErrorResult.ts
+index 7bc0dba..4dbd74d 100644
+--- a/open-sse/handlers/chatCore/streamErrorResult.ts
++++ b/open-sse/handlers/chatCore/streamErrorResult.ts
+@@ -8,7 +8,13 @@
+  * message/code/type crosses the canonical sanitizer; raw internal fields stay outside this body.
+  */
+ 
+-import { buildErrorBody, sanitizeErrorMessage } from "../../utils/error.ts";
++import { HTTP_STATUS } from "../../config/constants.ts";
++import {
++  CODEX_PROXY_EGRESS_CODE,
++  CODEX_PROXY_EGRESS_MESSAGE,
++  markCodexProxyEgressResponse,
++} from "../../utils/codexProxyEgress.ts";
++import { buildErrorBody, createErrorResult, sanitizeErrorMessage } from "../../utils/error.ts";
+ 
+ export interface SafeErrorMetadata {
+   code?: string;
+@@ -65,6 +71,17 @@ export function isSemaphoreCapacityError(error: unknown): error is Error & { cod
+   return code === "SEMAPHORE_TIMEOUT" || code === "SEMAPHORE_QUEUE_FULL";
+ }
+ 
++export function createCodexProxyEgressResult() {
++  const result = createErrorResult(
++    HTTP_STATUS.BAD_GATEWAY,
++    CODEX_PROXY_EGRESS_MESSAGE,
++    null,
++    CODEX_PROXY_EGRESS_CODE
++  );
++  markCodexProxyEgressResponse(result.response);
++  return result;
++}
++
+ export function createStreamingErrorResult(
+   statusCode: number,
+   message: string,
+diff --git a/open-sse/handlers/chatCore/streamingResponse.ts b/open-sse/handlers/chatCore/streamingResponse.ts
+index 2f294c0..b5c3c01 100644
+--- a/open-sse/handlers/chatCore/streamingResponse.ts
++++ b/open-sse/handlers/chatCore/streamingResponse.ts
+@@ -3,6 +3,11 @@ import type {
+   HttpAttemptRejectionSlot,
+ } from "../../utils/providerHttpAttempts.ts";
+ import { projectFailureUsageErrorCode } from "./failureUsage.ts";
++import {
++  CODEX_PROXY_EGRESS_CODE,
++  CODEX_PROXY_EGRESS_MESSAGE,
++  isCodexProxyEgressError,
++} from "../../utils/codexProxyEgress.ts";
+ import { isHedgeCancelledReasonError } from "../../services/combo/comboAbortReasons.ts";
+ import { isPassiveCodex, recordRejectedToken } from "../../services/tokenRefresh/passiveCodex.ts";
+ 
+@@ -68,6 +73,7 @@ import { updateProviderConnection, getProviderConnectionById } from "@/lib/db/pr
+ import { wasRefreshTokenRotated } from "@omniroute/open-sse/services/refreshSerializer.ts";
+ 
+ import {
++  createCodexProxyEgressResult,
+   createSafeAbortError,
+   createStreamingErrorResult,
+   isSemaphoreCapacityError,
+@@ -490,10 +496,11 @@ export async function runStreamingResponse(deps: StreamingDeps) {
+       }
+     }
+     upstreamHttpSelection = isRequestAborted ? null : rejection.selection;
++    const isCodexProxyFailure = !isRequestAborted && isCodexProxyEgressError(error);
+     // #8376: proxyFetch tags unreachable transport failures so they remain
+     // distinguishable from ordinary provider 5xx responses.
+     const isProxyUnreachableFailure =
+-      !isRequestAborted && errorMetadata.errorCode === "proxy_unreachable";
++      !isRequestAborted && (isCodexProxyFailure || errorMetadata.errorCode === "proxy_unreachable");
+     const errorCode = errorMetadata.code;
+     const localRateLimitFailure = localLimiterErrors.getClientSafeLocalRateLimitError(error);
+     const failureStatus = isRequestAborted
+@@ -509,22 +516,29 @@ export async function runStreamingResponse(deps: StreamingDeps) {
+               : HTTP_STATUS.BAD_GATEWAY;
+     const failureMessage = isRequestAborted
+       ? "Request aborted"
+-      : (() => {
+-          try {
+-            return formatProviderError(
+-              localRateLimitFailure ?? error,
+-              provider,
+-              model,
+-              failureStatus
+-            );
+-          } catch {
+-            // Formatting is diagnostic only; hostile rejection metadata falls back safely.
+-            return errorMetadata.message || "Upstream provider error";
+-          }
+-        })();
++      : isCodexProxyFailure
++        ? CODEX_PROXY_EGRESS_MESSAGE
++        : (() => {
++            try {
++              return formatProviderError(
++                localRateLimitFailure ?? error,
++                provider,
++                model,
++                failureStatus
++              );
++            } catch {
++              // Formatting is diagnostic only; hostile rejection falls back safely.
++              return errorMetadata.message || "Upstream provider error";
++            }
++          })();
+     const safeFailureMessage = sanitizeErrorMessage(failureMessage) || "Upstream provider error";
+     const upstreamErrorCode =
+-      localRateLimitFailure?.code ?? (isProxyUnreachableFailure ? "proxy_unreachable" : errorCode);
++      localRateLimitFailure?.code ??
++      (isCodexProxyFailure
++        ? CODEX_PROXY_EGRESS_CODE
++        : isProxyUnreachableFailure
++          ? "proxy_unreachable"
++          : errorCode);
+     // Tag our own deadline timeouts (fetch-start TimeoutError / body BodyTimeoutError,
+     // both surfaced as a 504) as "upstream_timeout" so the cooldown layer can tell a
+     // slow-but-not-failed request apart from a real provider 5xx. (Antigravity already
+@@ -589,7 +603,7 @@ export async function runStreamingResponse(deps: StreamingDeps) {
+     });
+     persistFailureUsage(failureStatus, persistentErrorCode);
+     console.log(`${COLORS.red}[ERROR] ${safeFailureMessage}${COLORS.reset}`);
+-    if (stream && upstreamErrorCode) {
++    if (stream && upstreamErrorCode && !isCodexProxyFailure) {
+       const result = createStreamingErrorResult(
+         failureStatus,
+         failureMessage,
+@@ -616,13 +630,9 @@ export async function runStreamingResponse(deps: StreamingDeps) {
+         },
+       };
+     }
+-    const result = createErrorResult(
+-      failureStatus,
+-      failureMessage,
+-      null,
+-      upstreamErrorCode,
+-      upstreamErrorType
+-    );
++    const result = isCodexProxyFailure
++      ? createCodexProxyEgressResult()
++      : createErrorResult(failureStatus, failureMessage, null, upstreamErrorCode, upstreamErrorType);
+     localLimiterErrors.markTrustedLocalRateLimitResponse(result.response, error);
+     return {
+       response: result,
+diff --git a/open-sse/services/combo/comboPredicates.ts b/open-sse/services/combo/comboPredicates.ts
+index b602305..71a6e71 100644
+--- a/open-sse/services/combo/comboPredicates.ts
++++ b/open-sse/services/combo/comboPredicates.ts
+@@ -36,6 +36,7 @@ import { isResourceNotFoundResponse } from "../errorClassifier.ts";
+ import { isOpencodeFreeTierRefusal } from "../../executors/opencodeGeoBlock.ts";
+ import { isChatGptWebBridgeFailure } from "../../utils/chatgptWebBridgeFailure.ts";
+ import { getTrustedLocalRateLimitResponse } from "../rateLimitManager/errors.ts";
++import { isCodexProxyEgressResponse } from "../../utils/codexProxyEgress.ts";
+ import { TRANSLATION_FAILURE_CODE } from "../../handlers/chatCore/translationFailure.ts";
+ import { isLocalModelPolicyResponse } from "../resolvedModelAccess.ts";
+ import { isInstanceDraining as isDraining } from "../../utils/drainStatus.ts";
+@@ -439,6 +440,7 @@ export function isComboRequestScopedFailure(
+   return (
+     isLocalModelPolicyResponse(response) ||
+     getTrustedLocalRateLimitResponse(response) !== null ||
++    isCodexProxyEgressResponse(response) ||
+     isRequestScopedUpstreamFailure(error) ||
+     (response.status === 404 && isResourceNotFoundResponse(errorText)) ||
+     // #14313: body-only free-tier refusals (relayed sentence, no error.type kept).
+diff --git a/open-sse/utils/codexProxyEgress.ts b/open-sse/utils/codexProxyEgress.ts
+new file mode 100644
+index 0000000..6d2e471
+--- /dev/null
++++ b/open-sse/utils/codexProxyEgress.ts
+@@ -0,0 +1,40 @@
++export const CODEX_PROXY_EGRESS_RETRY_DELAY_MS = 3000;
++export const CODEX_PROXY_EGRESS_CODE = "proxy_egress_unreachable";
++export const CODEX_PROXY_EGRESS_MESSAGE = "Codex upstream proxy is unreachable";
++
++// The process-wide patched fetch can come from a different bundled copy than chatCore.
++const key = Symbol.for("omniroute.codex.proxy-egress");
++const globalStore = globalThis as typeof globalThis & {
++  [key]?: { failures: WeakSet<object>; responses: WeakSet<Response> };
++};
++const { failures, responses } = (globalStore[key] ??= {
++  failures: new WeakSet(),
++  responses: new WeakSet(),
++});
++
++export function createCodexProxyEgressError() {
++  const error = Object.assign(new Error(CODEX_PROXY_EGRESS_MESSAGE), {
++    code: "PROXY_UNREACHABLE",
++    errorCode: CODEX_PROXY_EGRESS_CODE,
++  });
++  failures.add(error);
++  return error;
++}
++
++export function isCodexProxyEgressError(error: unknown): boolean {
++  return typeof error === "object" && error !== null && failures.has(error);
++}
++
++export function markCodexProxyEgressResponse(response: Response): void {
++  responses.add(response);
++}
++
++/** A provider-controlled code or message is not proof of a local egress failure. */
++export function isCodexProxyEgressResponse(response: Response | null | undefined): boolean {
++  return !!response && responses.has(response);
++}
++
++export function inheritCodexProxyEgressResponse(source: Response, target: Response): Response {
++  if (responses.has(source)) responses.add(target);
++  return target;
++}
+diff --git a/open-sse/utils/proxyFetch.ts b/open-sse/utils/proxyFetch.ts
+index 1582c04..58d3201 100644
+--- a/open-sse/utils/proxyFetch.ts
++++ b/open-sse/utils/proxyFetch.ts
+@@ -1,6 +1,7 @@
+ // @ts-nocheck
+ import "./setupPolyfill.ts";
+ import { AsyncLocalStorage } from "node:async_hooks";
++import timers from "node:timers/promises";
+ import { fetch as undiciFetch, Agent } from "undici";
+ import {
+   buildVercelRelayHeaders,
+@@ -23,6 +24,10 @@ import { tlsFingerprintProviderAllowed } from "./tlsFingerprintExclusions.ts";
+ import { describeFallbackFailure, redactProxyDetailsInMessage } from "./proxyFetchRedaction.ts";
+ import { recordFinalTransportOutcome, recordProxiedSuccess } from "./proxyTransportOutcome.ts";
+ import { sanitizeTransportError } from "./proxyTransportError.ts";
++import {
++  CODEX_PROXY_EGRESS_RETRY_DELAY_MS,
++  createCodexProxyEgressError,
++} from "./codexProxyEgress.ts";
+ import { isProxyReachable } from "@/lib/proxyHealth";
+ import { isDirectBypassHost } from "./proxyDirectBypass.ts";
+ import { noProxyMatch, resolveEnvProxyUrl } from "./proxyEnv.ts";
+@@ -146,6 +151,21 @@ function tagProxyUnreachable<T>(err: T): T {
+   return err;
+ }
+ 
++type CodexHttpProxyScope = { canRetry: boolean };
++
++/** Only the executor's inference fetch participates, not refresh or telemetry fetches. */
++export function fetchCodexHttpDispatch(url: string, init: RequestInit): Promise<Response> {
++  const scope = codexHttpProxyContext.getStore();
++  if (!scope) return fetch(url, init);
++  codexHttpFetches.set(init, scope);
++  return fetch(url, init).then((response) => {
++    // A redirect or provider-level recovery may dispatch again, but this request
++    // has already received headers. Do not spend the egress retry after that.
++    scope.canRetry = false;
++    return response;
++  });
++}
++
+ /** Per-request TLS identity and success telemetry. */
+ type TlsFingerprintStore = {
+   used: boolean;
+@@ -512,6 +532,8 @@ type PatchState = {
+   originalFetch: typeof globalThis.fetch;
+   proxyContext: AsyncLocalStorage<unknown>;
+   tlsFingerprintContext?: AsyncLocalStorage<TlsFingerprintStore>;
++  codexHttpProxyContext?: AsyncLocalStorage<CodexHttpProxyScope>;
++  codexHttpFetches?: WeakMap<RequestInit, CodexHttpProxyScope>;
+   isPatched: boolean;
+ };
+ 
+@@ -541,6 +563,10 @@ const originalFetch = patchState.originalFetch;
+ const originalFetchWithDispatcher = originalFetch as FetchWithDispatcher;
+ const proxyContext = patchState.proxyContext;
+ const tlsFingerprintContext = patchState.tlsFingerprintContext;
++const codexHttpProxyContext = (patchState.codexHttpProxyContext ??=
++  new AsyncLocalStorage<CodexHttpProxyScope>());
++const codexHttpFetches = (patchState.codexHttpFetches ??=
++  new WeakMap<RequestInit, CodexHttpProxyScope>());
+ 
+ /**
+  * A loopback target is this process. Private-network peers are not loopback:
+@@ -606,7 +632,7 @@ function getTargetUrl(input) {
+ export async function runWithProxyContext(
+   proxyConfig,
+   fn,
+-  opts?: { directFallbackOnUnreachable?: boolean }
++  opts?: { directFallbackOnUnreachable?: boolean; codexHttpEgress?: boolean }
+ ) {
+   if (typeof fn !== "function") {
+     throw new TypeError("runWithProxyContext requires a callback function");
+@@ -643,6 +669,8 @@ export async function runWithProxyContext(
+   // only if the probe resolves UNREACHABLE while the request is still in flight
+   // do we fail fast with PROXY_UNREACHABLE (503).
+   const isVercelRelay = isRelayType((effectiveProxyConfig as { type?: string })?.type);
++  const codexHttpEgress =
++    opts?.codexHttpEgress === true && !!proxyConfig && !!resolvedProxyUrl && !isVercelRelay;
+   let unreachableProbe: Promise<boolean> | null = null;
+   // Nested same-context call (the active proxyContext already IS this config):
+   // skip the reachability probe and family pre-check — the outer scope already
+@@ -660,7 +688,9 @@ export async function runWithProxyContext(
+         );
+         return runDirect();
+       }
+-    } else if (new URL(resolvedProxyUrl).protocol !== "socks5:") {
++    } else if (!codexHttpEgress && new URL(resolvedProxyUrl).protocol !== "socks5:") {
++      // Codex HTTP waits for the actual send to settle. The racing TCP probe
++      // cannot prove the optimistic POST was not already delivered.
+       // Fire the probe WITHOUT awaiting; dispatch optimistically below.
+       unreachableProbe = isProxyReachable(resolvedProxyUrl);
+     }
+@@ -714,6 +744,8 @@ export async function runWithProxyContext(
+       if (sink) sink.proxy = effectiveProxyConfig;
+     }
+ 
++    if (codexHttpEgress) return codexHttpProxyContext.run({ canRetry: true }, fn);
++
+     const requestPromise = Promise.resolve().then(() => fn());
+     if (!unreachableProbe) return requestPromise;
+ 
+@@ -791,6 +823,8 @@ async function patchedFetchUnrecorded(
+   options: FetchWithDispatcherOptions = {},
+   deps: ProxyFetchDeps = {}
+ ) {
++  const codexHttpScope = codexHttpFetches.get(options);
++  if (codexHttpScope) codexHttpFetches.delete(options);
+   // Drop invisible characters (ZWSP, BOM, stray controls) a pasted key can carry;
+   // undici would otherwise reject every request. Clean headers keep the same object.
+   const cleanHeaders = options?.headers ? sanitizeHeaderValues(options.headers) : undefined;
+@@ -1158,6 +1192,7 @@ async function patchedFetchUnrecorded(
+     }
+     throw lastRelayError;
+   }
++  const codexProxyScope = source === "context" ? codexHttpScope : undefined;
+ 
+   // The proxied TLS overlay is deliberately narrow: approved provider, exact
+   // http(s) proxy, no relay/family pinning, and only options wreq can preserve.
+@@ -1185,6 +1220,7 @@ async function patchedFetchUnrecorded(
+       return await guardTlsFirstByte(response);
+     } catch (error) {
+       if (isCallerAbort(error, getEffectiveSignal(input, options))) throw error;
++      if (codexProxyScope && isProxyUnreachableError(error)) throw createCodexProxyEgressError();
+       const sessionHadCookies =
+         !!error &&
+         typeof error === "object" &&
+@@ -1227,6 +1263,28 @@ async function patchedFetchUnrecorded(
+       if (isCallerAbort(error, getEffectiveSignal(input, options))) throw error;
+       const msg = error instanceof Error ? error.message : String(error);
+       const errCode = (error as { code?: unknown })?.code;
++      if (codexProxyScope) {
++        const preSend = isPreSendConnectionError(error);
++        if (preSend || errCode === "PROXY_UNREACHABLE" || isProxyUnreachableError(error)) {
++          if (attempt === 0 && codexProxyScope.canRetry && preSend && !hasNonReplayableProxyBody) {
++            codexProxyScope.canRetry = false;
++            const signal = getEffectiveSignal(input, options);
++            try {
++              await timers.setTimeout(CODEX_PROXY_EGRESS_RETRY_DELAY_MS, undefined, {
++                signal: signal ?? undefined,
++              });
++            } catch (waitError) {
++              signal?.throwIfAborted();
++              throw waitError;
++            }
++            signal?.throwIfAborted();
++            continue;
++          }
++          codexProxyScope.canRetry = false;
++          recordFinalTransportOutcome(proxyUrl, targetUrl);
++          throw createCodexProxyEgressError();
++        }
++      }
+       const isTransportFailure =
+         msg.includes("fetch failed") ||
+         errCode === "ECONNREFUSED" ||
+@@ -1235,6 +1293,7 @@ async function patchedFetchUnrecorded(
+         msg.includes("UND_ERR");
+       if (
+         attempt === 0 &&
++        !codexProxyScope &&
+         maxProxyAttempts > 1 &&
+         isTransportFailure &&
+         canResendAfterTransportError(input, options, error)
+diff --git a/open-sse/utils/publicErrorIdentifiers.ts b/open-sse/utils/publicErrorIdentifiers.ts
+index 5f43b05..5fdd17a 100644
+--- a/open-sse/utils/publicErrorIdentifiers.ts
++++ b/open-sse/utils/publicErrorIdentifiers.ts
+@@ -208,6 +208,7 @@ const SAFE_PUBLIC_ERROR_IDENTIFIERS = new Set([
+   "provider_not_configured",
+   "provider_retired",
+   "provider_unavailable",
++  "proxy_egress_unreachable",
+   "proxy_family_unavailable",
+   "proxy_request_failed",
+   "proxy_unavailable",
 diff --git a/scripts/dev/responses-ws-proxy.mjs b/scripts/dev/responses-ws-proxy.mjs
-index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042dea0f4e26 100644
+index 75af825..f7396a7 100644
 --- a/scripts/dev/responses-ws-proxy.mjs
 +++ b/scripts/dev/responses-ws-proxy.mjs
-@@ -123,7 +123,7 @@ function toStringOrNull(value) {
+@@ -57,13 +57,15 @@ export const RESPONSES_WS_PUBLIC_PATHS = new Set([
+ ]);
+ 
+ const INTERNAL_ROUTE = "/api/internal/codex-responses-ws";
++const PROXY_EGRESS_CODE = "proxy_egress_unreachable";
++const PROXY_EGRESS_MESSAGE = "Could not establish configured proxy egress.";
++const PROXY_EGRESS_RETRY_DELAY_MS = 3000;
+ const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+ const WS_QUERY_TOKEN_KEYS = ["api_key", "token", "access_token"];
+ const textDecoder = new TextDecoder();
+ const DEFAULT_MAX_WS_BUFFER_BYTES = 16 * 1024 * 1024;
+ const DEFAULT_MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
+-// #7388: sentinel turn key for session-ending terminal events that don't carry
+-// a `response.id` (prepare failure, upstream error/close, connect failure).
++// #7388: sentinel turn key for terminal failures that don't carry a response.id.
+ const SESSION_TERMINAL_TURN_KEY = "__session_terminal__";
+ 
+ class WebSocketInputTooLargeError extends Error {
+@@ -123,7 +125,7 @@ function toStringOrNull(value) {
    return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
  }
  
@@ -46,7 +575,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
    return {
      type: "response.failed",
      response: {
-@@ -132,6 +132,7 @@ function buildFailurePayload(code, message) {
+@@ -132,6 +134,7 @@ function buildFailurePayload(code, message) {
        error: {
          code,
          message,
@@ -54,7 +583,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
        },
      },
    };
-@@ -187,15 +188,174 @@ function responsesEventCarriesOutput(data) {
+@@ -187,15 +190,174 @@ function responsesEventCarriesOutput(data) {
    return false;
  }
  
@@ -206,7 +735,8 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
 -  const statusText = toStringOrNull(response.status) || "";
 +  const response = isRecord(message.response) ? message.response : null;
 +  const statusText = toStringOrNull(response?.status) || "";
-+
+ 
+-  if (type === "response.completed" || type === "response.done" || statusText === "completed") {
 +  if (type === "error" || type === "response.failed") {
 +    const requestError = getResponseRequestError(message, response, type, firstReply);
 +    if (requestError || type === "error") return requestError;
@@ -227,13 +757,12 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
 +      responseBody: response,
 +    };
 +  }
- 
--  if (type === "response.completed" || type === "response.done" || statusText === "completed") {
++
 +  if (incomplete || type === "response.completed" || type === "response.done" || statusText === "completed") {
      return {
        status: 200,
        success: true,
-@@ -205,7 +365,7 @@ function getTerminalResponseEvent(rawData) {
+@@ -205,7 +367,7 @@ function getTerminalResponseEvent(rawData) {
    }
  
    if (type === "response.failed" || type === "response.error" || statusText === "failed") {
@@ -242,7 +771,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
        ? response.error
        : isRecord(message.error)
          ? message.error
-@@ -216,7 +376,7 @@ function getTerminalResponseEvent(rawData) {
+@@ -216,7 +378,7 @@ function getTerminalResponseEvent(rawData) {
        errorCode: toStringOrNull(error?.code) || "upstream_response_failed",
        errorMessage:
          toStringOrNull(error?.message) ||
@@ -251,7 +780,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
          "Codex upstream response failed",
        terminalMessage: message,
        responseBody: response,
-@@ -252,55 +412,59 @@ export function encodeWsFrame(opcode, payload = Buffer.alloc(0)) {
+@@ -252,55 +414,59 @@ export function encodeWsFrame(opcode, payload = Buffer.alloc(0)) {
    return Buffer.concat([header, payloadBuffer]);
  }
  
@@ -354,7 +883,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
    }
  
    return {
-@@ -475,7 +639,91 @@ async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload, f
+@@ -475,7 +641,118 @@ async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload, f
    } catch {
      json = null;
    }
@@ -373,6 +902,33 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
 +  return /^(?:Error: )?Failed to send WebSocket upgrade request: error sending request for uri \([^)\r\n]+\): (?:client error \(Connect\): )+unexpected EOF$/.test(
 +    message
 +  );
++}
++
++function isProxiedUpgradeConnectFailure(error) {
++  const message = error instanceof Error ? error.message : String(error);
++  // wreq-js 3.2.0 applies options.proxy to its native upgrade client. These
++  // prefixes are emitted by proxy setup and wreq's HTTP CONNECT/SOCKS handshakes.
++  if (/^(?:Error: )?Failed to create proxy(?::|$)/.test(message)) return true;
++  if (
++    /^(?:Error: )?Failed to send WebSocket upgrade request: error sending request for uri \([^)\r\n]+\): (?:client error \(Connect\): )+(?:tunnel error:|SOCKS error:|proxy connect error:|connection reset\b)/i.test(
++      message
++    )
++  ) {
++    return true;
++  }
++
++  // A pre-upgrade reset/EOF on a configured path does not identify which
++  // peer reset it. Origin HTTP rejections and generic TLS errors are not resets.
++  if (isUpgradeConnectEof(message)) return true;
++  for (let cause = error, depth = 0; cause && depth < 3; cause = cause.cause, depth++) {
++    if (
++      cause.code === "ECONNRESET" ||
++      /^(?:(?:read|connect) )?ECONNRESET(?:\s|$)/.test(cause.message ?? "")
++    ) {
++      return true;
++    }
++  }
++  return false;
 +}
 +
 +// Native errors can contain credentials or URLs. Emit recognized signals only.
@@ -447,7 +1003,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
  }
  
  class ResponsesWsSession {
-@@ -507,26 +755,27 @@ class ResponsesWsSession {
+@@ -507,33 +784,33 @@ class ResponsesWsSession {
      this.maxBufferBytes = normalizePositiveInteger(maxBufferBytes, DEFAULT_MAX_WS_BUFFER_BYTES);
      this.maxMessageBytes = normalizePositiveInteger(maxMessageBytes, DEFAULT_MAX_WS_MESSAGE_BYTES);
      this.sessionId = randomUUID();
@@ -483,7 +1039,16 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
      // #7388: logging must be scoped per logical turn (one `response.create`
      // through its terminal event), not once for the lifetime of the WS
      // connection — a single boolean here silently dropped every turn after
-@@ -555,25 +804,30 @@ class ResponsesWsSession {
+     // the first on a reused connection. Terminal events carry a
+-    // `response.id` we can key on; session-ending failure paths (prepare
+-    // failure, upstream error/close, connect failure) don't, so they fall
+-    // back to a session-scoped sentinel key that still logs exactly once.
++    // `response.id` we can key on; bridge failures without an id use the
++    // sentinel, which each newly admitted create resets.
+     this.loggedTurnIds = new Set();
+     this.lastSeenAt = Date.now();
+ 
+@@ -555,25 +832,30 @@ class ResponsesWsSession {
    }
  
    enqueueData(chunk) {
@@ -530,7 +1095,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
      this.fragmentOpcode = null;
      this.fragmentParts = [];
      this.fragmentBytes = 0;
-@@ -588,33 +842,152 @@ class ResponsesWsSession {
+@@ -588,33 +870,152 @@ class ResponsesWsSession {
      this.sendFrame(0x1, Buffer.from(jsonStringifySafe(payload), "utf8"));
    }
  
@@ -664,10 +1229,9 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
 +    if (offset < buffer.length) {
 +      const bytes = Buffer.from(buffer.subarray(offset));
 +      this.buffer = { bytes, length: bytes.length };
-     }
-   }
- 
--  async handleFrame(frame) {
++    }
++  }
++
 +  dispatchFrame(buffer, header) {
 +    const pending = this.handleFrame(decodeClientFrame(buffer, header));
 +    if (!pending) return;
@@ -691,14 +1255,15 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
 +        this.queuedFrameBytes -= batch.bytes.length;
 +      }
 +      this.dispatchFrame(batch.bytes, header);
-+    }
-+  }
-+
+     }
+   }
+ 
+-  async handleFrame(frame) {
 +  handleFrame(frame) {
      switch (frame.opcode) {
        case 0x0:
          if (this.fragmentOpcode === null) {
-@@ -634,7 +1007,7 @@ class ResponsesWsSession {
+@@ -634,7 +1035,7 @@ class ResponsesWsSession {
            this.fragmentOpcode = null;
            this.fragmentParts = [];
            this.fragmentBytes = 0;
@@ -707,7 +1272,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
          }
          return;
        case 0x1:
-@@ -650,11 +1023,7 @@ class ResponsesWsSession {
+@@ -650,11 +1051,7 @@ class ResponsesWsSession {
            }
            return;
          }
@@ -720,7 +1285,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
        case 0x9:
          this.sendFrame(0xa, frame.payload);
          return;
-@@ -666,7 +1035,7 @@ class ResponsesWsSession {
+@@ -666,7 +1063,7 @@ class ResponsesWsSession {
      }
    }
  
@@ -729,7 +1294,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
      if (payload.length > this.maxMessageBytes) {
        throw new WebSocketInputTooLargeError("WebSocket message exceeds configured limit");
      }
-@@ -684,17 +1053,15 @@ class ResponsesWsSession {
+@@ -684,17 +1081,15 @@ class ResponsesWsSession {
        return;
      }
  
@@ -751,7 +1316,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
      const prepared = await callInternal(
        this.fetchImpl,
        this.baseUrl,
-@@ -705,6 +1072,7 @@ class ResponsesWsSession {
+@@ -705,27 +1100,42 @@ class ResponsesWsSession {
          headers: getAuthHeaders(this.requestUrl, this.requestHeaders, this.forwarding),
          message,
          response: responseBody,
@@ -759,7 +1324,26 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
        },
        this.forwarding
      );
-@@ -723,9 +1091,21 @@ class ResponsesWsSession {
+ 
+     if (!prepared.ok) {
+-      const message2 =
+-        prepared.json?.error?.message ||
+-        prepared.json?.message ||
+-        prepared.text ||
+-        "Codex WS prepare failed";
+       const code = prepared.json?.error?.code || "codex_ws_prepare_failed";
+-      const error = new Error(message2);
++      const error = new Error(
++        code === PROXY_EGRESS_CODE
++          ? PROXY_EGRESS_MESSAGE
++          : prepared.json?.error?.message ||
++            prepared.json?.message ||
++            prepared.text ||
++            "Codex WS prepare failed"
++      );
+       error.code = code;
+       error.status = prepared.status;
+       if (code === "responses_websocket_http_fallback") error.httpFallback = true;
        throw error;
      }
  
@@ -782,7 +1366,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
        account: toStringOrNull(prepared.json?.account),
        provider: toStringOrNull(prepared.json?.provider) || "codex",
        model: toStringOrNull(prepared.json?.model) || toStringOrNull(responseBody.model),
-@@ -740,104 +1120,115 @@ class ResponsesWsSession {
+@@ -740,104 +1150,123 @@ class ResponsesWsSession {
          toStringOrNull(responseBody.service_tier) || toStringOrNull(responseBody.serviceTier),
      };
  
@@ -815,14 +1399,22 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
 -        throw new Error("First Responses WebSocket message must be response.create");
 +  async connectUpstream({ upstreamUrl, options, key }) {
 +    this.forwardStage = "connect";
-+    for (let attempt = 0; attempt < 2 && !this.closed; attempt++) {
++    for (let attempt = 0; !this.closed; attempt++) {
 +      let upstream;
 +      let detail;
 +      try {
 +        upstream = await this.wsFactory(upstreamUrl, options);
 +      } catch (error) {
 +        if (this.closed) return null;
-+        if (attempt !== 0 || !isUpgradeConnectEof(error instanceof Error ? error.message : String(error))) {
++        if (options.proxy && isProxiedUpgradeConnectFailure(error)) {
++          if (!(await this.handleProxyEgressFailure())) return null;
++          continue;
++        }
++        if (
++          this.proxyEgressRetried ||
++          attempt !== 0 ||
++          !isUpgradeConnectEof(error instanceof Error ? error.message : String(error))
++        ) {
 +          throw error;
 +        }
 +        detail = "unexpected_eof";
@@ -857,7 +1449,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
 +        closeUpstream(upstream);
 +        detail = "closed_before_send";
 +      }
-+      if (!detail || attempt !== 0) {
++      if (!detail || attempt !== 0 || this.proxyEgressRetried) {
 +        throw new Error("Codex WebSocket closed before request submission");
 +      }
 +      // No response.create has been submitted. Keep the same prepared route.
@@ -981,7 +1573,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
    }
  
    sendPreparedResponse(upstream, message, preparedBody) {
-@@ -850,6 +1241,8 @@ class ResponsesWsSession {
+@@ -850,6 +1279,8 @@ class ResponsesWsSession {
        reasoning: { effort: preparedBody?.reasoning?.effort },
      };
      try {
@@ -990,7 +1582,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
        upstream.send(serialized);
      } catch (error) {
        this.upstreamRequestIntent = null;
-@@ -857,92 +1250,154 @@ class ResponsesWsSession {
+@@ -857,92 +1288,206 @@ class ResponsesWsSession {
      }
    }
  
@@ -1083,7 +1675,17 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
 +    }
 +    this.currentRequestBody = responseBody;
 +    this.forwardStage = "prepare";
-+    const prepared = await this.runPrepare(message, responseBody);
++    this.proxyEgressRetried = false;
++    let prepared;
++    while (!this.closed) {
++      try {
++        prepared = await this.runPrepare(message, responseBody);
++        break;
++      } catch (error) {
++        if (error?.code !== PROXY_EGRESS_CODE) throw error;
++        if (!(await this.handleProxyEgressFailure())) return;
++      }
++    }
 +    if (this.closed) return;
 +    let upstream = this.upstream;
 +    if (upstream && !isUpstreamOpen(upstream)) {
@@ -1116,30 +1718,53 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
 +    this.sendPreparedResponse(ready, withPreparedResponseCreate(message, preparedBody), preparedBody);
 +  }
 +
-+  handleForwardError(error, reused, started) {
-+    if (this.closed) return;
-+    if (this.forwardStage === "send") {
-+      // Delivery is uncertain even when send throws synchronously.
-+      const code = "upstream_websocket_send_failed";
-+      warnWsFailure("send", this.sessionId, code, {
-+        reused, elapsedMs: Date.now() - started, status: 502, ...failureDiagnostics(error),
-+      });
++  // Only prepare and the factory's pre-upgrade rejection can enter this path.
++  // Share one retry budget across them, before invoking upstream.send at all.
++  async handleProxyEgressFailure() {
++    if (this.closed) return false;
++    if (this.proxyEgressRetried) {
++      warnWsFailure(this.forwardStage, this.sessionId, PROXY_EGRESS_CODE, { status: 502 });
++      const terminalMessage = this.sendFailure(PROXY_EGRESS_CODE, PROXY_EGRESS_MESSAGE);
        void this.persistHistory({
 -        status: Number.isInteger(error?.status) ? error.status : 502,
 +        status: 502,
          success: false,
-         errorCode: code,
+-        errorCode: code,
 -        errorMessage: messageText,
 -        terminalMessage: failurePayload,
-+        errorMessage: "Upstream WebSocket send failed",
-+        terminalMessage: buildFailurePayload(code, "Upstream WebSocket send failed"),
++        errorCode: PROXY_EGRESS_CODE,
++        errorMessage: PROXY_EGRESS_MESSAGE,
++        terminalMessage,
        });
 -      this.close(1011, "upstream_connect_failed");
-+      this.close(1011, "upstream_send_failed");
-+      return;
++      this.closeCurrentUpstream();
++      this.releaseLeaseId(this.leaseId);
++      this.leaseId = null;
++      this.preparedContext = null;
++      this.currentRequestBody = null;
++      this.upstreamRequestIntent = null;
++      this.firstReply = null;
++      this.turnStartedAt = null;
++      this.turnFirstOutputAt = null;
++      return false;
      }
--  }
--
++
++    this.proxyEgressRetried = true;
++    warnWsFailure("proxy_egress_retry", this.sessionId, PROXY_EGRESS_CODE, {
++      phase: this.forwardStage,
++      delayMs: PROXY_EGRESS_RETRY_DELAY_MS,
++    });
++    await new Promise((resolve) => {
++      const timer = setTimeout(resolve, PROXY_EGRESS_RETRY_DELAY_MS);
++      this.cancelProxyEgressRetry = () => {
++        clearTimeout(timer);
++        resolve();
++      };
++    });
++    this.cancelProxyEgressRetry = null;
++    return !this.closed;
+   }
+ 
 -  releaseLease() {
 -    if (this.leaseReleased || this.leaseReleaseInFlight || !this.leaseId) return;
 -    this.leaseReleaseInFlight = true;
@@ -1161,6 +1786,24 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
 -        this.leaseReleaseInFlight = false;
 -        const retry = setTimeout(() => this.releaseLease(), 1000);
 -        retry.unref?.();
++  handleForwardError(error, reused, started) {
++    if (this.closed) return;
++    if (this.forwardStage === "send") {
++      // Delivery is uncertain even when send throws synchronously.
++      const code = "upstream_websocket_send_failed";
++      warnWsFailure("send", this.sessionId, code, {
++        reused, elapsedMs: Date.now() - started, status: 502, ...failureDiagnostics(error),
+       });
++      void this.persistHistory({
++        status: 502,
++        success: false,
++        errorCode: code,
++        errorMessage: "Upstream WebSocket send failed",
++        terminalMessage: buildFailurePayload(code, "Upstream WebSocket send failed"),
++      });
++      this.close(1011, "upstream_send_failed");
++      return;
++    }
 +    if (this.forwardStage === "prepare" && error?.httpFallback) {
 +      // The upgrade already succeeded. A wrapped WS rejection is not an HTTP
 +      // upgrade rejection and does not itself make the client retry over HTTP.
@@ -1179,7 +1822,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
 +        errorCode: failure.error.code,
 +        errorMessage: failure.error.message,
 +        terminalMessage: failure,
-       });
++      });
 +      this.close(1008, "http_transport_required");
 +      return;
 +    }
@@ -1218,7 +1861,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
    }
  
    releaseLeaseId(leaseId) {
-@@ -972,14 +1427,13 @@ class ResponsesWsSession {
+@@ -972,14 +1517,13 @@ class ResponsesWsSession {
      terminalMessage = null,
      responseBody = null,
    } = {}) {
@@ -1236,7 +1879,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
      const turnId = toStringOrNull(terminalMessage?.response?.id) || SESSION_TERMINAL_TURN_KEY;
      if (this.loggedTurnIds.has(turnId)) return;
      this.loggedTurnIds.add(turnId);
-@@ -988,13 +1442,12 @@ class ResponsesWsSession {
+@@ -988,13 +1532,12 @@ class ResponsesWsSession {
      if (turnId !== SESSION_TERMINAL_TURN_KEY) this.upstreamRequestIntent = null;
  
      const finishedAt = Date.now();
@@ -1252,7 +1895,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
          this.fetchImpl,
          this.baseUrl,
          this.bridgeSecret,
-@@ -1013,7 +1466,7 @@ class ResponsesWsSession {
+@@ -1013,7 +1556,7 @@ class ResponsesWsSession {
            success,
            errorCode,
            errorMessage,
@@ -1261,7 +1904,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
            upstreamRequestIntent,
            terminalMessage,
            responseBody,
-@@ -1023,23 +1476,24 @@ class ResponsesWsSession {
+@@ -1023,23 +1566,24 @@ class ResponsesWsSession {
          },
          this.forwarding
        );
@@ -1299,7 +1942,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
  
      const reasonBuffer = Buffer.from(reason, "utf8");
      const payload = Buffer.allocUnsafe(2 + reasonBuffer.length);
-@@ -1056,17 +1510,16 @@ class ResponsesWsSession {
+@@ -1056,17 +1600,17 @@ class ResponsesWsSession {
      }, 50).unref?.();
    }
  
@@ -1308,6 +1951,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
      if (this.closed) return;
      this.closed = true;
 -    this.releaseLease();
++    this.cancelProxyEgressRetry?.();
 +    this.releaseLeaseId(this.leaseId);
 +    this.leaseId = null;
      clearInterval(this.pingTimer);
@@ -1323,7 +1967,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
    }
  }
  
-@@ -1095,21 +1548,6 @@ export function createResponsesWsProxy({
+@@ -1095,21 +1639,6 @@ export function createResponsesWsProxy({
          return false;
        }
  
@@ -1345,7 +1989,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
        const upgradeHeader = String(req.headers.upgrade || "").toLowerCase();
        if (upgradeHeader !== "websocket") {
          writeHttpError(
-@@ -1167,6 +1605,20 @@ export function createResponsesWsProxy({
+@@ -1167,6 +1696,20 @@ export function createResponsesWsProxy({
            return true;
          }
  
@@ -1367,7 +2011,7 @@ index 75af82599951f2851f0cdac4bed32a336189c56f..7a32ad6e5fe6ca81c3667e8aba67042d
          const headers = [
            "HTTP/1.1 101 Switching Protocols",
 diff --git a/src/app/api/internal/codex-responses-ws/route.ts b/src/app/api/internal/codex-responses-ws/route.ts
-index 210c29e62918f6f5a423466749ad71ba695aad68..fadbe3edbd14d48365ef62524ccc507029b7f685 100644
+index 210c29e..1bdbde8 100644
 --- a/src/app/api/internal/codex-responses-ws/route.ts
 +++ b/src/app/api/internal/codex-responses-ws/route.ts
 @@ -12,7 +12,11 @@ import { authorizeWebSocketHandshake, extractWsTokenFromRequest } from "@/lib/ws
@@ -1574,7 +2218,31 @@ index 210c29e62918f6f5a423466749ad71ba695aad68..fadbe3edbd14d48365ef62524ccc5070
        return {
          error: jsonError(
            400,
-@@ -661,37 +693,38 @@ async function resolveCodexProxy(
+@@ -636,11 +668,11 @@ async function resolveCodexUpstreamContext(
+   };
+ }
+ 
+-async function resolveCodexProxy(
++async function resolveCodexProxyConfig(
+   connectionId: string,
+   apiKeyId?: string | null,
+   provider?: string
+-): Promise<string | undefined> {
++) {
+   try {
+     // #14531: resolve through the same full cascade the HTTP path uses
+     // (per-key → account → provider → combo → global, Proxy Registry first,
+@@ -653,45 +685,46 @@ async function resolveCodexProxy(
+       apiKeyId ?? undefined,
+       provider ?? undefined
+     );
+-    return proxyConfigToUrl(resolved?.proxy ?? null) || undefined;
++    return resolved?.proxy ?? null;
+   } catch (err) {
+     log.warn(`[codex-responses-ws] proxy resolution failed: ${sanitizeErrorMessage(err)}`);
+-    return undefined;
++    return null;
+   }
  }
  
  async function prepare(body: JsonRecord) {
@@ -1685,16 +2353,29 @@ index 210c29e62918f6f5a423466749ad71ba695aad68..fadbe3edbd14d48365ef62524ccc5070
        applyResponsesWsUpstreamHeaders(executor.buildHeaders(credentialsWithFingerprint, true), {
          provider,
          model,
-@@ -782,35 +801,41 @@ async function prepare(body: JsonRecord) {
+@@ -782,35 +801,54 @@ async function prepare(body: JsonRecord) {
      // WebSocket too. #14531: resolve it through the full per-connection
      // cascade (Proxy Registry + legacy store, per-key → account → provider →
      // combo → global) the HTTP path uses, not just the legacy key_value map.
 -    proxy = await resolveCodexProxy(
-+    const proxy = await resolveCodexProxy(
++    const proxyConfig = await resolveCodexProxyConfig(
        refreshedCredentials.connectionId,
        metadata?.id ?? null,
        provider
      );
++    let proxy: string | undefined;
++    try {
++      proxy = proxyConfigToUrl(proxyConfig) || undefined;
++    } catch {
++      // A proxy was selected, but could not be set up. Do not silently go direct
++      // or expose its credentials. A bound lease still belongs to the bridge.
++      if (!existingLease) releaseCodexWsLease(leaseId);
++      return jsonError(
++        502,
++        "proxy_egress_unreachable",
++        "Could not establish configured proxy egress."
++      );
++    }
 +
 +    // Session cleanup may have released the lease while prepare awaited policy or I/O.
 +    const leasedConnectionId = getCodexWsLeaseConnectionId(leaseId);
@@ -1745,6 +2426,128 @@ index 210c29e62918f6f5a423466749ad71ba695aad68..fadbe3edbd14d48365ef62524ccc5070
  }
  
  export async function POST(request: Request) {
+diff --git a/src/sse/handlers/chat.ts b/src/sse/handlers/chat.ts
+index bcea3f9..7801785 100644
+--- a/src/sse/handlers/chat.ts
++++ b/src/sse/handlers/chat.ts
+@@ -226,6 +226,7 @@ import {
+   shouldRetrySameAccountTransport,
+   sameAccountTransportRetryDelayMs,
+ } from "../services/sameAccountTransportRetry";
++import { isCodexProxyEgressResponse } from "@omniroute/open-sse/utils/codexProxyEgress.ts";
+ import { constrainConnectionsToQuota, resolveQuotaKeyScope } from "../../lib/quota/quotaKey";
+ import { checkConnectionCapacity } from "../utils/backpressure";
+ import {
+@@ -2271,6 +2272,9 @@ async function handleSingleModelChat(
+         releaseOAuthSession();
+         return successResponse;
+       }
++      if (isCodexProxyEgressResponse(result.response)) {
++        return withSelectedConnectionHeader(result.response, credentials.connectionId);
++      }
+       // Never let generic account fallback or affinity eviction move a Muse caller.
+       if (museOwner) {
+         const museDelayMs = muse.museRetryDelay(
+diff --git a/src/sse/handlers/chat/responsePolicies.ts b/src/sse/handlers/chat/responsePolicies.ts
+index 86aa9d2..4cbd728 100644
+--- a/src/sse/handlers/chat/responsePolicies.ts
++++ b/src/sse/handlers/chat/responsePolicies.ts
+@@ -1,18 +1,23 @@
+ /**
+  * Carry per-Response routing policies from the provider response onto the wrapper that
+- * chat.ts / chatHelpers.ts actually return. Both markers live in module-level WeakMaps keyed by
++ * chat.ts / chatHelpers.ts actually return. These markers live in weak collections keyed by
+  * the Response object, so a cloned/wrapped Response loses them unless they are copied here:
+  *  - provider-probe provenance (`providerProbeResult`);
+  *  - the trusted empty-turn execution record (#16072, `emptyTurnPolicy`), without which a
+- *    valid empty terminal turn is re-classified as a failed empty response after wrapping.
++ *    valid empty terminal turn is re-classified as a failed empty response after wrapping;
++ *  - trusted Codex proxy-egress failures, which must not become account cooldowns on a wrapper.
+  *
+  * Extracted so the frozen chat.ts / chatHelpers.ts do not grow (file-size gate).
+  */
+ import { inheritEmptyTurnPolicy } from "@omniroute/open-sse/utils/emptyTurnPolicy.ts";
++import { inheritCodexProxyEgressResponse } from "@omniroute/open-sse/utils/codexProxyEgress.ts";
+ import { inheritProviderProbeResponse } from "@/shared/utils/providerProbeResult";
+ 
+ export { inheritProviderProbeResponse };
+ 
+ export function inheritResponsePolicies(source: Response, target: Response): Response {
+-  return inheritEmptyTurnPolicy(source, inheritProviderProbeResponse(source, target));
++  return inheritCodexProxyEgressResponse(
++    source,
++    inheritEmptyTurnPolicy(source, inheritProviderProbeResponse(source, target))
++  );
+ }
+diff --git a/src/sse/handlers/chatHelpers.ts b/src/sse/handlers/chatHelpers.ts
+index 3a5ca9f..133c63c 100644
+--- a/src/sse/handlers/chatHelpers.ts
++++ b/src/sse/handlers/chatHelpers.ts
+@@ -22,6 +22,11 @@ import { updateProviderCredentials } from "../services/tokenRefresh";
+ import { detectFormatFromEndpoint } from "@omniroute/open-sse/services/provider.ts";
+ import { resolveChatCoreTargetFormat } from "@omniroute/open-sse/handlers/chatCore/targetFormat.ts";
+ import { handleChatCore } from "@omniroute/open-sse/handlers/chatCore.ts";
++import {
++  isCodexAppServerRequired,
++  isCodexResponsesWebSocketRequired,
++} from "@omniroute/open-sse/executors/codex.ts";
++import { isCodexProxyEgressResponse } from "@omniroute/open-sse/utils/codexProxyEgress.ts";
+ import {
+   checkResourcePressureGuard,
+   type ResourcePressureGuardResult,
+@@ -509,9 +514,16 @@ export async function executeChatWithBreaker({
+   }
+ 
+   try {
++    const codexHttpEgress =
++      provider === "codex" &&
++      !!proxyInfo?.proxy &&
++      !isCodexAppServerRequired(refreshedCredentials) &&
++      !isCodexResponsesWebSocketRequired(model, refreshedCredentials);
++    const executeUnderProxy = <T>(fn: () => T) =>
++      runWithProxyContext(proxyInfo?.proxy || null, fn, { codexHttpEgress });
+     const chatFn = () =>
+       capture(() =>
+-        runWithProxyContext(proxyInfo?.proxy || null, () =>
++        executeUnderProxy(() =>
+           (handleChatCore as any)({
+             body: { ...body, model: `${provider}/${model}` },
+             // Preserve the resolved catalog metadata and per-model wire format
+@@ -1157,7 +1169,9 @@ export async function safeLogEvents({
+     // proxy selection feedback is best-effort; never break the request path
+   }
+   // Rolling per-connection TTFB/outcome for the opt-in p2c latency term (never throws).
+-  recordConnectionOutcome(credentials?.connectionId, model, proxyLatency, result?.success === true);
++  if (!isCodexProxyEgressResponse(result?.response)) {
++    recordConnectionOutcome(credentials?.connectionId, model, proxyLatency, result?.success === true);
++  }
+ 
+   try {
+     await logProxyJournal({
+diff --git a/src/sse/handlers/chatPredicates.ts b/src/sse/handlers/chatPredicates.ts
+index 6932ec7..fe5f91a 100644
+--- a/src/sse/handlers/chatPredicates.ts
++++ b/src/sse/handlers/chatPredicates.ts
+@@ -8,6 +8,7 @@ import { getTrustedLocalRateLimitResponse } from "@omniroute/open-sse/services/r
+ import { TRANSLATION_FAILURE_CODE } from "@omniroute/open-sse/handlers/chatCore/translationFailure";
+ import { isProviderCircuitOpenResult } from "@omniroute/open-sse/services/combo/comboPredicates.ts";
+ import { isChatGptWebBridgeFailure } from "@omniroute/open-sse/utils/chatgptWebBridgeFailure.ts";
++import { isCodexProxyEgressResponse } from "@omniroute/open-sse/utils/codexProxyEgress.ts";
+ 
+ export { isChatGptWebBridgeFailure };
+ 
+@@ -41,7 +42,10 @@ export function shouldTripProviderBreakerForResult(
+       String(result.errorCode ?? result.error ?? "")
+     ) &&
+     !isRequestScopedUpstreamFailure({ code: result.errorCode, type: result.errorType }) &&
+-    !(result.response && getTrustedLocalRateLimitResponse(result.response)) &&
++    !(
++      result.response &&
++      (getTrustedLocalRateLimitResponse(result.response) || isCodexProxyEgressResponse(result.response))
++    ) &&
+     !isLocalStreamLifecycleError(result.error) &&
+     !isChatGptWebBridgeFailure(provider, result.error) &&
+     !isLocalExecutionError(result.error) &&
 diff --git a/src/sse/services/auth.ts b/src/sse/services/auth.ts
 index 941b5658389dfbdafafedd9bf5319bdc905f1142..e75e5a1a14473f4bdeedabd7c9c07f4052c13a2c 100644
 --- a/src/sse/services/auth.ts
@@ -1846,6 +2649,312 @@ index 344c5ceab55c65fd45f57b8646facd553ffae364..9c172475a3ba2bbd45c8f9cb647a30e4
    /** API-key-scoped ordered preference. Only ranks connections that survived eligibility gates. */
    preferredConnectionIds?: string[] | null;
    /** The pin was chosen by the operator for this request (x-omniroute-connection), not derived by a combo. */
+diff --git a/tests/unit/14531-codex-ws-registry-proxy.test.ts b/tests/unit/14531-codex-ws-registry-proxy.test.ts
+index 30ca686..632ff40 100644
+--- a/tests/unit/14531-codex-ws-registry-proxy.test.ts
++++ b/tests/unit/14531-codex-ws-registry-proxy.test.ts
+@@ -28,9 +28,11 @@ delete process.env.HTTPS_PROXY;
+ delete process.env.HTTP_PROXY;
+ delete process.env.ALL_PROXY;
+ 
++// DB-backed modules must load after setting the isolated test DATA_DIR.
+ const core = await import("../../src/lib/db/core.ts");
+ const { createProviderConnection } = await import("../../src/lib/db/providers.ts");
+ const proxiesDb = await import("../../src/lib/db/proxies.ts");
++const { setProxyForLevel } = await import("../../src/lib/db/settings.ts");
+ const { POST } = await import("../../src/app/api/internal/codex-responses-ws/route.ts");
+ 
+ let connectionId = "";
+@@ -54,8 +56,8 @@ test.after(() => {
+   fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+ });
+ 
+-async function prepareProxyField(): Promise<string | undefined> {
+-  const result = await POST(
++function prepareCodexWs() {
++  return POST(
+     new Request("http://omniroute.local/api/internal/codex-responses-ws", {
+       method: "POST",
+       headers: {
+@@ -70,6 +72,10 @@ async function prepareProxyField(): Promise<string | undefined> {
+       }),
+     })
+   );
++}
++
++async function prepareProxyField(): Promise<string | undefined> {
++  const result = await prepareCodexWs();
+   const body = await result.json();
+   assert.equal(result.status, 200, JSON.stringify(body));
+   // Release the per-account WS lease so the next prepare() is not starved.
+@@ -136,7 +142,6 @@ test("a Proxy Registry assignment at the global scope reaches the WS prepare res
+ });
+ 
+ test("control: a legacy key_value provider proxy still reaches the WS prepare response", async () => {
+-  const { setProxyForLevel } = await import("../../src/lib/db/settings.ts");
+   const { invalidateProxyCache } = await import("../../open-sse/utils/networkProxy.ts");
+   await setProxyForLevel("provider", "codex", "http://legacy-proxy.local:8888");
+   invalidateProxyCache();
+@@ -154,3 +159,20 @@ test("control: with nothing configured the prepare response carries no proxy", a
+   const proxy = await prepareProxyField();
+   assert.equal(proxy, undefined);
+ });
++
++test("an invalid configured proxy fails WS prepare without exposing credentials or stranding the lease", async () => {
++  await setProxyForLevel("provider", "codex", "http://private-user:private-pass@bad host:8080");
++  try {
++    const result = await prepareCodexWs();
++    assert.equal(result.status, 502);
++    const body = await result.json();
++    assert.equal(body.error.code, "proxy_egress_unreachable");
++    assert.equal(body.error.message, "Could not establish configured proxy egress.");
++    assert.equal(body.leaseId, undefined);
++    assert.equal(body.proxy, undefined);
++    assert.doesNotMatch(JSON.stringify(body), /private-user|private-pass|bad host/);
++  } finally {
++    await setProxyForLevel("provider", "codex", null);
++  }
++  assert.equal(await prepareProxyField(), undefined, "the next prepare can take a fresh lease");
++});
+diff --git a/tests/unit/codex-http-proxy-egress.test.ts b/tests/unit/codex-http-proxy-egress.test.ts
+new file mode 100644
+index 0000000..e75ea20
+--- /dev/null
++++ b/tests/unit/codex-http-proxy-egress.test.ts
+@@ -0,0 +1,233 @@
++import assert from "node:assert/strict";
++import { setImmediate as nextTurn } from "node:timers/promises";
++import test, { type TestContext } from "node:test";
++import { createChatPipelineHarness } from "../integration/_chatPipelineHarness.ts";
++
++// Set up the isolated data directory before loading modules in the chat pipeline.
++const harness = await createChatPipelineHarness("codex-http-proxy-egress");
++const { dispatchGuarded } = await import("../../open-sse/executors/dispatchPin.ts");
++const { proxyFetch, resolveProxyForRequest, runWithProxyContext } =
++  await import("../../open-sse/utils/proxyFetch.ts");
++const { isCodexProxyEgressError } = await import("../../open-sse/utils/codexProxyEgress.ts");
++const { getConnectionLatencyStats } =
++  await import("../../open-sse/services/connectionLatencyTracker.ts");
++const { getProviderConnectionById } = await import("../../src/lib/db/providers.ts");
++
++const target = "https://chatgpt.com/backend-api/codex/responses";
++const proxy = {
++  type: "http",
++  host: "127.0.0.1",
++  port: "18991",
++  username: "proxy-user",
++  password: "private-proxy-password",
++};
++const proxyHost = `${proxy.host}:${proxy.port}`;
++const model = "codex/gpt-5.5";
++
++function transportError(code: string) {
++  return new TypeError("fetch failed", {
++    cause: Object.assign(
++      new Error(`sensitive socket details at http://${proxy.username}:${proxy.password}@${proxyHost}`),
++      { code }
++    ),
++  });
++}
++
++function mockProxy(t: TestContext, send: (options: RequestInit) => Promise<Response>) {
++  const attempts: Array<{ options: RequestInit & { dispatcher?: unknown }; proxyUrl: string }> = [];
++  t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
++    if (String(url) !== target) return Response.json({});
++    return proxyFetch(url, options, {
++      undiciFetch: async (_url: unknown, init: unknown) => {
++        const proxyUrl = resolveProxyForRequest(url).proxyUrl;
++        assert.ok(proxyUrl, "Codex must not escape the explicit proxy");
++        const forwarded = init as RequestInit & { dispatcher?: unknown };
++        attempts.push({ options: forwarded, proxyUrl });
++        return send(forwarded);
++      },
++    });
++  });
++  return attempts;
++}
++
++function httpPost(signal?: AbortSignal) {
++  return runWithProxyContext(
++    proxy,
++    () =>
++      dispatchGuarded("codex", target, {
++        method: "POST",
++        body: JSON.stringify({ input: "ping" }),
++        signal,
++      }),
++    { codexHttpEgress: true }
++  );
++}
++
++async function seedProxiedConnection() {
++  const first = await harness.seedConnection("codex", { priority: 1 });
++  assert.ok(first?.id);
++  await harness.settingsDb.setProxyForLevel("key", first.id, proxy);
++  return first.id;
++}
++
++async function accountState(connectionId: string) {
++  const row = await getProviderConnectionById(connectionId);
++  assert.ok(row);
++  const { isActive, testStatus, rateLimitedUntil, errorCode, lastError, lastErrorType, providerSpecificData } =
++    row;
++  return {
++    isActive,
++    testStatus,
++    rateLimitedUntil,
++    errorCode,
++    lastError,
++    lastErrorType,
++    providerSpecificData,
++  };
++}
++
++function chatRequest(stream: boolean) {
++  return harness.buildRequest({
++    body: { model, stream, messages: [{ role: "user", content: "ping" }] },
++  });
++}
++
++test.beforeEach(() => {
++  process.env.NO_PROXY = "";
++  process.env.no_proxy = "";
++  process.env.ENABLE_TLS_FINGERPRINT = "false";
++  return harness.resetStorage();
++});
++test.after(() => harness.cleanup());
++
++test("an explicit Codex HTTP pre-send failure retries once after exactly 3000 ms on the same proxy and POST", { timeout: 10_000 }, async (t) => {
++  const first = Promise.withResolvers<void>();
++  let sends = 0;
++  const attempts = mockProxy(t, async () => {
++    if (++sends === 1) {
++      t.mock.timers.enable({ apis: ["setTimeout"] });
++      first.resolve();
++      throw transportError("ECONNREFUSED");
++    }
++    return Response.json({ recovered: true });
++  });
++  const pending = httpPost();
++  await Promise.race([first.promise, pending.then(() => assert.fail("no proxy attempt"))]);
++  await nextTurn();
++  t.mock.timers.tick(2999);
++  await nextTurn();
++  assert.equal(sends, 1);
++  t.mock.timers.tick(1);
++  await nextTurn();
++  assert.equal(sends, 2);
++  assert.deepEqual(await (await pending).json(), { recovered: true });
++  assert.equal(attempts[0].proxyUrl, attempts[1].proxyUrl);
++  assert.equal(attempts[0].options.body, attempts[1].options.body);
++  assert.notEqual(attempts[0].options.dispatcher, attempts[1].options.dispatcher);
++});
++
++for (const stream of [false, true]) {
++  test(`exhausting the explicit Codex HTTP proxy retry never writes account health (stream=${stream})`, { timeout: 60_000 }, async (t) => {
++    const connectionId = await seedProxiedConnection();
++    const before = await accountState(connectionId);
++    const first = Promise.withResolvers<void>();
++    let sends = 0;
++    const attempts = mockProxy(t, async () => {
++      if (++sends === 1) {
++        t.mock.timers.enable({ apis: ["setTimeout"] });
++        first.resolve();
++      }
++      throw transportError("ECONNREFUSED");
++    });
++    const pending = harness.handleChat(chatRequest(stream));
++    await Promise.race([first.promise, pending.then(() => assert.fail("no proxy attempt"))]);
++    await nextTurn();
++    t.mock.timers.tick(3000);
++    await nextTurn();
++    assert.equal(sends, 2);
++    t.mock.timers.reset();
++    const response = await pending;
++    assert.equal(response.status, 502);
++    assert.match(response.headers.get("content-type") ?? "", /^application\/json/);
++    assert.equal(response.headers.get("x-omniroute-selected-connection-id"), connectionId);
++    const text = await response.text();
++    assert.equal(JSON.parse(text).error.code, "proxy_egress_unreachable");
++    assert.doesNotMatch(text, /private-proxy-password|sensitive socket details|127\.0\.0\.1|ECONNREFUSED/);
++    assert.equal(attempts.length, 2, "no executor or account fallback retry after the egress retry");
++    assert.deepEqual(await accountState(connectionId), before);
++    assert.equal(getConnectionLatencyStats(connectionId).samples, 0);
++  });
++}
++
++test("an ambiguous Codex POST socket failure is not replayed and does not cool the account", async (t) => {
++  const connectionId = await seedProxiedConnection();
++  const before = await accountState(connectionId);
++  const attempts = mockProxy(t, async () => {
++    throw transportError("UND_ERR_SOCKET");
++  });
++  const response = await harness.handleChat(chatRequest(true));
++  assert.equal(response.status, 502);
++  assert.equal((await response.json()).error.code, "proxy_egress_unreachable");
++  assert.equal(attempts.length, 1);
++  assert.deepEqual(await accountState(connectionId), before);
++});
++
++test("a Codex proxy retry stops on client abort during the wait", async (t) => {
++  const started = Promise.withResolvers<void>();
++  const attempts = mockProxy(t, async () => {
++    started.resolve();
++    throw transportError("ECONNREFUSED");
++  });
++  const controller = new AbortController();
++  const pending = httpPost(controller.signal);
++  const aborted = assert.rejects(pending, (error) => error === controller.signal.reason);
++  await Promise.race([started.promise, aborted.then(() => assert.fail("aborted before first send"))]);
++  await nextTurn();
++  controller.abort();
++  await aborted;
++  assert.equal(attempts.length, 1);
++});
++
++test("a follow-up Codex HTTP send cannot spend the egress retry after upstream headers", async (t) => {
++  const attempts = mockProxy(t, async () => {
++    if (attempts.length === 1) return Response.json({ ok: true });
++    throw transportError("ECONNREFUSED");
++  });
++  await runWithProxyContext(
++    proxy,
++    async () => {
++      const first = await dispatchGuarded("codex", target, { method: "POST", body: "first" });
++      assert.equal(first.status, 200);
++      await assert.rejects(
++        dispatchGuarded("codex", target, { method: "POST", body: "follow-up" }),
++        isCodexProxyEgressError
++      );
++    },
++    { codexHttpEgress: true }
++  );
++  assert.equal(attempts.length, 2);
++});
++
++test("a genuine quota refusal still blocks the next Codex model request even if its code matches the local egress code", async (t) => {
++  await seedProxiedConnection();
++  const attempts = mockProxy(t, async () =>
++    Response.json(
++      {
++        error: {
++          code: "proxy_egress_unreachable",
++          type: "usage_limit_reached",
++          message: "You have hit your ChatGPT usage limit",
++        },
++      },
++      { status: 429, headers: { "Retry-After": "3600" } }
++    )
++  );
++  const response = await harness.handleChat(chatRequest(false));
++  assert.equal(response.status, 429);
++  await response.text();
++  assert.equal(attempts.length, 1);
++  const blocked = await harness.handleChat(chatRequest(false));
++  assert.equal(blocked.status, 429);
++  await blocked.text();
++  assert.equal(attempts.length, 1, "model quota must prevent another upstream call");
++});
 diff --git a/tests/unit/codex-responses-ws-custom-tools.test.ts b/tests/unit/codex-responses-ws-custom-tools.test.ts
 index e6b25a004e8eace62f58147a56c5c65bd8b66dc8..99133a5304ac1f44f704eec7343bca9dd1b4cd48 100644
 --- a/tests/unit/codex-responses-ws-custom-tools.test.ts
@@ -2357,10 +3466,10 @@ index 5b975fceba4d2483f666cd89d1a1506149889447..22f2a96132c69a8854781479da483e37
              response: { ...body.response, model: "gpt-5.5" },
 diff --git a/tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs b/tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1d97e3502cb8a2155944c4fd7570717680288125
+index 0000000..83a8704
 --- /dev/null
 +++ b/tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs
-@@ -0,0 +1,992 @@
+@@ -0,0 +1,1192 @@
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import { EventEmitter } from "node:events";
@@ -3230,13 +4339,11 @@ index 0000000000000000000000000000000000000000..1d97e3502cb8a2155944c4fd75707176
 +  );
 +}
 +
-+test("connect EOF retries once on the same route and completes without a failed turn", { timeout: 5000 }, async (t) => {
++test("direct connect EOF retries immediately on the same route", { timeout: 5000 }, async (t) => {
 +  const attempts = [];
 +  const sent = [];
-+  const proxy = `http://${secret}`;
 +  const upstream = { send(frame) { sent.push(JSON.parse(frame)); }, close() {} };
 +  const h = await harness(t, {
-+    prepare: () => json({ ...prepared, proxy }),
 +    factory: async (url, options) => {
 +      attempts.push({ url, headers: options.headers, proxy: options.proxy });
 +      if (attempts.length === 1) throw upgradeConnectEof();
@@ -3246,7 +4353,7 @@ index 0000000000000000000000000000000000000000..1d97e3502cb8a2155944c4fd75707176
 +  h.send();
 +  await waitFor(() => sent.length || serverMessages(h.socket).length, "first upstream send or failure");
 +  assert.deepEqual(attempts, Array(2).fill({
-+    url: prepared.upstreamUrl, headers: prepared.headers, proxy,
++    url: prepared.upstreamUrl, headers: prepared.headers, proxy: undefined,
 +  }));
 +  assert.equal(h.calls.filter((c) => c.action === "prepare").length, 1);
 +  assert.deepEqual(sent, [{ type: "response.create", ...prepared.response }]);
@@ -3259,14 +4366,198 @@ index 0000000000000000000000000000000000000000..1d97e3502cb8a2155944c4fd75707176
 +  assert.equal(h.warnings.length, 1);
 +});
 +
-+for (const scenario of ["repeated EOF", "upgrade rejection", "prepare EOF", "send EOF"]) {
++const configuredProxy = `http://${secret}`;
++const proxyEgressCode = "proxy_egress_unreachable";
++const proxyEgressMessage = "Could not establish configured proxy egress.";
++const flushBridge = () => new Promise((resolve) => setImmediate(resolve));
++
++function nativeProxyTunnelFailure() {
++  return new Error(
++    `Failed to send WebSocket upgrade request: error sending request for uri (https://upstream.invalid/responses): client error (Connect): client error (Connect): tunnel error: failed to create underlying connection: tcp connect error: ${leak}`
++  );
++}
++
++for (const [kind, failure] of [
++  ["native EOF", upgradeConnectEof],
++  ["socket reset", () => Object.assign(new Error(leak), { code: "ECONNRESET" })],
++  ["HTTP CONNECT failure", nativeProxyTunnelFailure],
++  ["SOCKS handshake failure", () => new Error(
++    "Failed to send WebSocket upgrade request: error sending request for uri (https://upstream.invalid/responses): client error (Connect): SOCKS error: error during SOCKS handshake: no acceptable auth methods"
++  )],
++  ["native proxy setup failure", () => new Error(`Failed to create proxy: ${leak}`)],
++]) {
++  test(`proxied ${kind} waits 3000 ms before submitting exactly once`, async (t) => {
++    t.mock.timers.enable({ apis: ["setTimeout"] });
++    const attempts = [];
++    const sent = [];
++    const upstream = { send(frame) { sent.push(JSON.parse(frame)); }, close() {} };
++    const h = await harness(t, {
++      prepare: () => json({ ...prepared, proxy: configuredProxy }),
++      factory: async (url, { proxy }) => {
++        attempts.push({ url, proxy });
++        if (attempts.length === 1) throw failure();
++        return upstream;
++      },
++    });
++    h.send();
++    await flushBridge();
++    const route = { url: prepared.upstreamUrl, proxy: configuredProxy };
++    assert.deepEqual(attempts, [route]);
++    const warning = assertWarning(h.warnings, "proxy_egress_retry");
++    assert.equal(warning.phase, "connect");
++    assert.equal(warning.delayMs, 3000);
++    t.mock.timers.tick(2999);
++    await flushBridge();
++    assert.deepEqual(attempts, [route]);
++    assert.deepEqual(sent, []);
++    assert.deepEqual(serverMessages(h.socket), []);
++    assert.equal(h.socket.writable, true);
++    t.mock.timers.tick(1);
++    await flushBridge();
++    assert.deepEqual(attempts, [route, route]);
++    assert.deepEqual(sent, [{ type: "response.create", ...prepared.response }]);
++    assert.equal(h.calls.filter((c) => c.action === "prepare").length, 1);
++
++    const terminal = { type: "response.completed", response: { id: "resp-retry" } };
++    upstream.onmessage({ data: JSON.stringify(terminal) });
++    assert.deepEqual(serverMessages(h.socket), [terminal]);
++    assert.deepEqual(h.calls.filter((c) => c.action === "log").map((c) => c.success), [true]);
++    assert.equal(h.warnings.length, 1);
++  });
++}
++
++for (const firstPhase of ["prepare", "connect"]) {
++  for (const lastPhase of firstPhase === "prepare" ? ["prepare", "connect"] : ["connect"]) {
++    test(`exhausted proxy egress (${firstPhase} → ${lastPhase}) releases the binding but keeps downstream reusable`, async (t) => {
++      t.mock.timers.enable({ apis: ["setTimeout"] });
++      const upstreams = [];
++      let failedPrepares = 0;
++      let failedConnects = 0;
++      const h = await harness(t, {
++        prepare: ({ response }) => {
++          if (response.input === "fail") {
++            const phase = ++failedPrepares === 1 ? firstPhase : lastPhase;
++            if (phase === "prepare") {
++              return json({ error: { code: proxyEgressCode, message: leak } }, 502);
++            }
++            return json({ ...prepared, proxy: configuredProxy, response });
++          }
++          const leaseId = response.input === "recover" ? "fresh-lease" : prepared.leaseId;
++          return json({ ...prepared, leaseId, response });
++        },
++        factory: async (_url, { proxy }) => {
++          if (proxy) {
++            failedConnects++;
++            throw nativeProxyTunnelFailure();
++          }
++          const upstream = {
++            sent: [], closes: 0,
++            send(frame) { this.sent.push(JSON.parse(frame)); },
++            close() { this.closes++; },
++          };
++          upstreams.push(upstream);
++          return upstream;
++        },
++      });
++      const complete = (upstream, id) => {
++        const terminal = { type: "response.completed", response: { id } };
++        upstream.onmessage({ data: JSON.stringify(terminal) });
++        return terminal;
++      };
++      h.send({ input: "initial" });
++      await flushBridge();
++      const initial = complete(upstreams[0], "initial-response");
++
++      h.send({ input: "fail" });
++      await flushBridge();
++      const retry = assertWarning(h.warnings, "proxy_egress_retry");
++      assert.equal(retry.phase, firstPhase);
++      assert.equal(failedPrepares, 1);
++      assert.equal(failedConnects, firstPhase === "connect" ? 1 : 0);
++      t.mock.timers.tick(2999);
++      await flushBridge();
++      assert.equal(h.socket.writable, true);
++      assert.deepEqual(serverMessages(h.socket), [initial]);
++      assert.equal(h.calls.some((c) => c.action === "release"), false);
++
++      t.mock.timers.tick(1);
++      await flushBridge();
++      t.mock.timers.tick(3000);
++      await flushBridge();
++      assert.equal(failedPrepares, firstPhase === "prepare" ? 2 : 1);
++      assert.equal(failedConnects, firstPhase === "connect" ? 2 : lastPhase === "connect" ? 1 : 0);
++      assert.equal(h.socket.writable, true);
++      assert.equal(assertWarning(h.warnings, lastPhase).code, proxyEgressCode);
++      assert.equal(h.warnings.length, 2);
++      const failure = {
++        type: "response.failed",
++        response: { id: null, status: "failed", error: { code: proxyEgressCode, message: proxyEgressMessage } },
++      };
++      assert.deepEqual(serverMessages(h.socket), [initial, failure]);
++      const log = h.calls.filter((c) => c.action === "log").at(-1);
++      assert.equal(log.status, 502);
++      assert.equal(log.errorCode, proxyEgressCode);
++      assert.equal(log.errorMessage, proxyEgressMessage);
++      assert.equal(log.firstOutputMs, null);
++      assert.deepEqual(log.terminalMessage, failure);
++      assert.equal(upstreams[0].closes, 1);
++      assert.deepEqual(upstreams[0].sent.map((m) => m.input), ["initial"]);
++      assert.deepEqual(h.calls.filter((c) => c.action === "release").map((c) => c.leaseId), [prepared.leaseId]);
++      assert.deepEqual(
++        h.calls.filter((c) => c.action === "prepare" && c.response.input === "fail")
++          .map((c) => c.existingLeaseId),
++        Array(failedPrepares).fill(prepared.leaseId)
++      );
++
++      h.send({ input: "recover" });
++      await flushBridge();
++      assert.equal(h.calls.filter((c) => c.action === "prepare").at(-1).existingLeaseId, undefined);
++      assert.deepEqual(upstreams[1].sent.map((m) => m.input), ["recover"]);
++      const recovered = complete(upstreams[1], "recovered-response");
++      assert.deepEqual(serverMessages(h.socket), [initial, failure, recovered]);
++      const logs = h.calls.filter((c) => c.action === "log");
++      assert.deepEqual(logs.map((c) => c.success), [true, false, true]);
++      assert.ok(logs.every((c) => c.sessionId === log.sessionId));
++    });
++  }
++}
++
++test("closing downstream during the proxy delay cancels the retry and releases the lease", async (t) => {
++  t.mock.timers.enable({ apis: ["setTimeout"] });
++  let connects = 0;
++  const h = await harness(t, {
++    prepare: () => json({ ...prepared, proxy: configuredProxy }),
++    factory: () => {
++      connects++;
++      throw nativeProxyTunnelFailure();
++    },
++  });
++  h.send();
++  await flushBridge();
++  assert.equal(assertWarning(h.warnings, "proxy_egress_retry").delayMs, 3000);
++  h.socket.destroy();
++  t.mock.timers.tick(3000);
++  await flushBridge();
++  assert.equal(connects, 1);
++  assert.deepEqual(serverMessages(h.socket), []);
++  assert.deepEqual(h.calls.filter((c) => c.action === "release").map((c) => c.leaseId), [prepared.leaseId]);
++  assert.equal(h.calls.some((c) => c.action === "log"), false);
++});
++
++for (const scenario of [
++  "repeated EOF", "upgrade rejection", "origin TLS error", "direct reset",
++  "prepare EOF", "send EOF", "send proxy reset",
++]) {
 +  test(`${scenario} leaves one terminal failure without an extra request`, { timeout: 5000 }, async (t) => {
 +    let connects = 0;
 +    let sends = 0;
++    const sendFailure = scenario.startsWith("send");
 +    const h = await harness(t, {
 +      prepare: () => {
 +        if (scenario === "prepare EOF") throw upgradeConnectEof();
-+        return json(prepared);
++        return json(["upgrade rejection", "origin TLS error", "send proxy reset"].includes(scenario)
++          ? { ...prepared, proxy: configuredProxy }
++          : prepared);
 +      },
 +      factory: () => {
 +        connects++;
@@ -3274,16 +4565,34 @@ index 0000000000000000000000000000000000000000..1d97e3502cb8a2155944c4fd75707176
 +        if (scenario === "upgrade rejection") {
 +          throw new Error("WebSocket handshake status: 403");
 +        }
-+        return { send() { sends++; throw upgradeConnectEof(); }, close() {} };
++        if (scenario === "origin TLS error") {
++          throw new Error(
++            "Failed to send WebSocket upgrade request: error sending request for uri (https://upstream.invalid/responses): client error (Connect): TLS handshake failed"
++          );
++        }
++        if (scenario === "direct reset") {
++          throw Object.assign(new Error(leak), { code: "ECONNRESET" });
++        }
++        return {
++          send() {
++            sends++;
++            if (scenario === "send proxy reset") {
++              throw Object.assign(new Error(leak), { code: "ECONNRESET" });
++            }
++            throw upgradeConnectEof();
++          },
++          close() {},
++        };
 +      },
 +    });
 +    h.send();
 +    await waitFor(() => h.calls.some((c) => c.action === "log"), "terminal failure");
++    const expectedCode = scenario === "direct reset" ? "ECONNRESET" : "upstream_websocket_connect_failed";
 +    assert.deepEqual(serverMessages(h.socket).map((m) => m.response.error.code),
-+      scenario === "send EOF" ? [] : ["upstream_websocket_connect_failed"]);
++      sendFailure ? [] : [expectedCode]);
 +    assert.deepEqual(h.calls.filter((c) => c.action === "log").map((c) => c.success), [false]);
 +    assert.equal(connects, scenario === "prepare EOF" ? 0 : scenario === "repeated EOF" ? 2 : 1);
-+    assert.equal(sends, scenario === "send EOF" ? 1 : 0);
++    assert.equal(sends, sendFailure ? 1 : 0);
 +    assert.equal(h.warnings.length, scenario === "repeated EOF" ? 2 : 1);
 +    if (scenario === "repeated EOF") {
 +      assert.equal(assertWarning(h.warnings, "connect_retry").detail, "unexpected_eof");
