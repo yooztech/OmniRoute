@@ -273,6 +273,7 @@
             "--test",
             "--test-force-exit",
             "--test-concurrency=2",
+            "tests/unit/body-size-guard.test.ts",
             "tests/unit/codex-http-proxy-egress.test.ts",
             "tests/unit/14531-codex-ws-registry-proxy.test.ts",
             "tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs",

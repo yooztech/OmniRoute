@@ -5,7 +5,7 @@
 `https://github.com/yooztech/OmniRoute`。
 
 当前 `config.json` 固定官方 `v3.8.53` / `191dce8d534ceb56c28a08e71381284a9a87838f`，
-下游 revision 为 `6`，镜像名为 `ghcr.io/yooztech/omniroute`。
+下游 revision 为 `7`，镜像名为 `ghcr.io/yooztech/omniroute`。
 `patches/series` 按顺序包含六个补丁：
 
 - `0001`：开启连接的“禁用此连接的冷却”后，普通瞬时 Codex／Spark 429 不新增
@@ -46,6 +46,8 @@
   下游关闭确认无需等待。下游协议关闭码不会妨碍上游清理；下游关闭后跳过尚未发起的握手，
   若握手已在进行，则关闭迟到的 socket，不发送请求帧。
   TCP 分段到达的大帧按已收到的数据扩容，不按声明长度一次分配；保留消息和排队字节上限。
+  恢复会话时，内部 `prepare` 只传一份输入；该接口为 16 MiB 的 WS 消息预留 1 MiB 封装空间，
+  不提高 WS 消息或其他 API 的上限。
   容器日志区分 `prepare`、`connect`、同步 `send`、异步 `upstream` 和 `history`，
   只输出受控的诊断字段。`history` 反映桥接请求失败，不代表 SQLite 已确认落盘。
   上游握手遇到 `Connect → unexpected EOF`，或返回的 socket 已不可用时，
@@ -160,9 +162,9 @@ GitHub Actions 仅在镜像发布 job 授予 `contents: read` 与 `packages: wri
 首次发布后还应检查 GHCR package 的可见性和仓库访问权限，不能假定镜像自动公开。
 官方 Dockerfile 的基础镜像仍可能来自公共镜像仓库；GHCR 登录不保证消除其拉取限流。
 
-镜像版本标签为 `3.8.53-fork.6` 和
-`sha-191dce8d534c-fork.6`（随配置中的版本、commit、revision 更新），不发布 `latest`。
-同时发布 `3.8.53-fork.6-<工具仓库HEAD前12位>` 来源标签；OCI revision label 记录工具仓库完整 HEAD，
+镜像版本标签为 `3.8.53-fork.7` 和
+`sha-191dce8d534c-fork.7`（随配置中的版本、commit、revision 更新），不发布 `latest`。
+同时发布 `3.8.53-fork.7-<工具仓库HEAD前12位>` 来源标签；OCI revision label 记录工具仓库完整 HEAD，
 额外 label 记录官方 SHA、tag 和补丁序列。应从已提交的工具和补丁构建，避免未提交内容缺少来源记录。
 同一配置的版本标签可以被再次构建覆盖，因此部署时应锁定发布所得 digest，
 并保留构建来源元数据。修改补丁或发布工具后应提升 revision，避免把不同内容当成同一版本。

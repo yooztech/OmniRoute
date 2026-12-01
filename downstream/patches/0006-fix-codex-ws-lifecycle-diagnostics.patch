@@ -21,36 +21,38 @@ Keep classified Codex egress failures separate from account health. Retry safe
 pre-submission failures once after three seconds; report exhausted WS turns
 without closing the client transport.
 ---
- open-sse/executors/dispatchPin.ts                  |    3 
- .../handlers/chatCore/nonStreamingProviderLeg.ts   |   31 -
- open-sse/handlers/chatCore/nonStreamingResponse.ts |    3 
- open-sse/handlers/chatCore/streamErrorResult.ts    |   19 
- open-sse/handlers/chatCore/streamingResponse.ts    |   56 +
- open-sse/services/combo/comboPredicates.ts         |    2 
+ open-sse/executors/dispatchPin.ts                  |    3 +-
+ .../handlers/chatCore/nonStreamingProviderLeg.ts   |   31 +-
+ open-sse/handlers/chatCore/nonStreamingResponse.ts |    3 +-
+ open-sse/handlers/chatCore/streamErrorResult.ts    |   19 +-
+ open-sse/handlers/chatCore/streamingResponse.ts    |   56 +-
+ open-sse/services/combo/comboPredicates.ts         |    2 +
  open-sse/utils/codexProxyEgress.ts                 |   40 +
- open-sse/utils/proxyFetch.ts                       |   63 +
- open-sse/utils/publicErrorIdentifiers.ts           |    1 
- scripts/dev/responses-ws-proxy.mjs                 | 1169 ++++++++++++++------
- src/app/api/internal/codex-responses-ws/route.ts   |  200 ++-
- src/sse/handlers/chat.ts                           |    4 
- src/sse/handlers/chat/responsePolicies.ts          |   11 
- src/sse/handlers/chatHelpers.ts                    |   18 
- src/sse/handlers/chatPredicates.ts                 |    6 
- src/sse/services/auth.ts                           |   19 
- src/sse/services/codexWsLease.ts                   |   17 
- src/sse/services/credentialSelectionOptions.ts     |    2 
- tests/unit/14531-codex-ws-registry-proxy.test.ts   |   28 
+ open-sse/utils/proxyFetch.ts                       |   63 +-
+ open-sse/utils/publicErrorIdentifiers.ts           |    1 +
+ scripts/dev/responses-ws-proxy.mjs                 | 1172 ++++++++++++++-----
+ src/app/api/internal/codex-responses-ws/route.ts   |  200 ++--
+ src/shared/middleware/bodySizeGuard.ts             |    2 +
+ src/sse/handlers/chat.ts                           |    4 +
+ src/sse/handlers/chat/responsePolicies.ts          |   11 +-
+ src/sse/handlers/chatHelpers.ts                    |   18 +-
+ src/sse/handlers/chatPredicates.ts                 |    6 +-
+ src/sse/services/auth.ts                           |   19 +-
+ src/sse/services/codexWsLease.ts                   |   17 +-
+ src/sse/services/credentialSelectionOptions.ts     |    2 +
+ tests/unit/14531-codex-ws-registry-proxy.test.ts   |   28 +-
+ tests/unit/body-size-guard.test.ts                 |   12 +
  tests/unit/codex-http-proxy-egress.test.ts         |  233 ++++
- tests/unit/codex-responses-ws-custom-tools.test.ts |   29 
+ tests/unit/codex-responses-ws-custom-tools.test.ts |   29 +-
  tests/unit/codex-ws-lease-contract.test.ts         |  218 +++-
- .../unit/codex-ws-policy-enforcement-6564.test.ts  |  139 ++
- .../responses-ws-proxy-compression-parity.test.ts  |    1 
- .../responses-ws-proxy-error-sanitization.test.mjs |    1 
- ...sponses-ws-proxy-lifecycle-diagnostics.test.mjs | 1192 ++++++++++++++++++++
- .../responses-ws-proxy-multi-turn-history.test.ts  |    1 
- tests/unit/responses-ws-proxy-turn-timing.test.mjs |    1 
- tests/unit/responses-ws-proxy.test.mjs             |   46 +
- 29 files changed, 3067 insertions(+), 486 deletions(-)
+ .../unit/codex-ws-policy-enforcement-6564.test.ts  |  139 ++-
+ .../responses-ws-proxy-compression-parity.test.ts  |    1 +
+ .../responses-ws-proxy-error-sanitization.test.mjs |    1 +
+ ...sponses-ws-proxy-lifecycle-diagnostics.test.mjs | 1209 ++++++++++++++++++++
+ .../responses-ws-proxy-multi-turn-history.test.ts  |    1 +
+ tests/unit/responses-ws-proxy-turn-timing.test.mjs |    1 +
+ tests/unit/responses-ws-proxy.test.mjs             |   46 +-
+ 31 files changed, 3099 insertions(+), 488 deletions(-)
 
 diff --git a/open-sse/executors/dispatchPin.ts b/open-sse/executors/dispatchPin.ts
 index f719600..b49778b 100644
@@ -545,7 +547,7 @@ index 5f43b05..5fdd17a 100644
    "proxy_request_failed",
    "proxy_unavailable",
 diff --git a/scripts/dev/responses-ws-proxy.mjs b/scripts/dev/responses-ws-proxy.mjs
-index 75af825..f7396a7 100644
+index 75af825..c060e0f 100644
 --- a/scripts/dev/responses-ws-proxy.mjs
 +++ b/scripts/dev/responses-ws-proxy.mjs
 @@ -57,13 +57,15 @@ export const RESPONSES_WS_PUBLIC_PATHS = new Set([
@@ -1229,9 +1231,10 @@ index 75af825..f7396a7 100644
 +    if (offset < buffer.length) {
 +      const bytes = Buffer.from(buffer.subarray(offset));
 +      this.buffer = { bytes, length: bytes.length };
-+    }
-+  }
-+
+     }
+   }
+ 
+-  async handleFrame(frame) {
 +  dispatchFrame(buffer, header) {
 +    const pending = this.handleFrame(decodeClientFrame(buffer, header));
 +    if (!pending) return;
@@ -1255,10 +1258,9 @@ index 75af825..f7396a7 100644
 +        this.queuedFrameBytes -= batch.bytes.length;
 +      }
 +      this.dispatchFrame(batch.bytes, header);
-     }
-   }
- 
--  async handleFrame(frame) {
++    }
++  }
++
 +  handleFrame(frame) {
      switch (frame.opcode) {
        case 0x0:
@@ -1307,18 +1309,21 @@ index 75af825..f7396a7 100644
 -  // "prepare" action — auth/policy/memory/reasoning-routing/compression — and refreshes
 -  // preparedContext, but never touches this.upstream/this.upstreamReady; the caller decides
 -  // whether a new upstream socket is needed.
+-  async runPrepare(message, responseBody) {
 +  // Every response.create runs auth, policy, memory and routing, even when the
 +  // existing upstream can be reused.
-   async runPrepare(message, responseBody) {
++  async runPrepare(responseBody) {
      // A prepare/connect failure for this turn must not reuse the previous intent.
      this.upstreamRequestIntent = null;
 +    const existingLeaseId = this.leaseId;
      const prepared = await callInternal(
        this.fetchImpl,
        this.baseUrl,
-@@ -705,27 +1100,42 @@ class ResponsesWsSession {
+@@ -703,29 +1098,43 @@ class ResponsesWsSession {
+       {
+         requestUrl: this.requestUrl,
          headers: getAuthHeaders(this.requestUrl, this.requestHeaders, this.forwarding),
-         message,
+-        message,
          response: responseBody,
 +        ...(existingLeaseId && { existingLeaseId }),
        },
@@ -1366,7 +1371,7 @@ index 75af825..f7396a7 100644
        account: toStringOrNull(prepared.json?.account),
        provider: toStringOrNull(prepared.json?.provider) || "codex",
        model: toStringOrNull(prepared.json?.model) || toStringOrNull(responseBody.model),
-@@ -740,104 +1150,123 @@ class ResponsesWsSession {
+@@ -740,104 +1149,123 @@ class ResponsesWsSession {
          toStringOrNull(responseBody.service_tier) || toStringOrNull(responseBody.serviceTier),
      };
  
@@ -1573,7 +1578,7 @@ index 75af825..f7396a7 100644
    }
  
    sendPreparedResponse(upstream, message, preparedBody) {
-@@ -850,6 +1279,8 @@ class ResponsesWsSession {
+@@ -850,6 +1278,8 @@ class ResponsesWsSession {
        reasoning: { effort: preparedBody?.reasoning?.effort },
      };
      try {
@@ -1582,7 +1587,7 @@ index 75af825..f7396a7 100644
        upstream.send(serialized);
      } catch (error) {
        this.upstreamRequestIntent = null;
-@@ -857,92 +1288,206 @@ class ResponsesWsSession {
+@@ -857,92 +1287,206 @@ class ResponsesWsSession {
      }
    }
  
@@ -1679,7 +1684,7 @@ index 75af825..f7396a7 100644
 +    let prepared;
 +    while (!this.closed) {
 +      try {
-+        prepared = await this.runPrepare(message, responseBody);
++        prepared = await this.runPrepare(responseBody);
 +        break;
 +      } catch (error) {
 +        if (error?.code !== PROXY_EGRESS_CODE) throw error;
@@ -1861,7 +1866,7 @@ index 75af825..f7396a7 100644
    }
  
    releaseLeaseId(leaseId) {
-@@ -972,14 +1517,13 @@ class ResponsesWsSession {
+@@ -972,14 +1516,13 @@ class ResponsesWsSession {
      terminalMessage = null,
      responseBody = null,
    } = {}) {
@@ -1879,7 +1884,7 @@ index 75af825..f7396a7 100644
      const turnId = toStringOrNull(terminalMessage?.response?.id) || SESSION_TERMINAL_TURN_KEY;
      if (this.loggedTurnIds.has(turnId)) return;
      this.loggedTurnIds.add(turnId);
-@@ -988,13 +1532,12 @@ class ResponsesWsSession {
+@@ -988,13 +1531,12 @@ class ResponsesWsSession {
      if (turnId !== SESSION_TERMINAL_TURN_KEY) this.upstreamRequestIntent = null;
  
      const finishedAt = Date.now();
@@ -1895,7 +1900,7 @@ index 75af825..f7396a7 100644
          this.fetchImpl,
          this.baseUrl,
          this.bridgeSecret,
-@@ -1013,7 +1556,7 @@ class ResponsesWsSession {
+@@ -1013,7 +1555,7 @@ class ResponsesWsSession {
            success,
            errorCode,
            errorMessage,
@@ -1904,7 +1909,7 @@ index 75af825..f7396a7 100644
            upstreamRequestIntent,
            terminalMessage,
            responseBody,
-@@ -1023,23 +1566,24 @@ class ResponsesWsSession {
+@@ -1023,23 +1565,24 @@ class ResponsesWsSession {
          },
          this.forwarding
        );
@@ -1942,7 +1947,7 @@ index 75af825..f7396a7 100644
  
      const reasonBuffer = Buffer.from(reason, "utf8");
      const payload = Buffer.allocUnsafe(2 + reasonBuffer.length);
-@@ -1056,17 +1600,17 @@ class ResponsesWsSession {
+@@ -1056,17 +1599,17 @@ class ResponsesWsSession {
      }, 50).unref?.();
    }
  
@@ -1967,7 +1972,7 @@ index 75af825..f7396a7 100644
    }
  }
  
-@@ -1095,21 +1639,6 @@ export function createResponsesWsProxy({
+@@ -1095,21 +1638,6 @@ export function createResponsesWsProxy({
          return false;
        }
  
@@ -1989,7 +1994,7 @@ index 75af825..f7396a7 100644
        const upgradeHeader = String(req.headers.upgrade || "").toLowerCase();
        if (upgradeHeader !== "websocket") {
          writeHttpError(
-@@ -1167,6 +1696,20 @@ export function createResponsesWsProxy({
+@@ -1167,6 +1695,20 @@ export function createResponsesWsProxy({
            return true;
          }
  
@@ -2426,6 +2431,19 @@ index 210c29e..1bdbde8 100644
  }
  
  export async function POST(request: Request) {
+diff --git a/src/shared/middleware/bodySizeGuard.ts b/src/shared/middleware/bodySizeGuard.ts
+index a1ec7ba..3761470 100644
+--- a/src/shared/middleware/bodySizeGuard.ts
++++ b/src/shared/middleware/bodySizeGuard.ts
+@@ -60,6 +60,8 @@ type BodySizeRule = {
+ };
+ 
+ const ROUTE_LIMITS: BodySizeRule[] = [
++  // The native Responses WS bridge wraps a decoded 16 MiB message with routing metadata.
++  { prefix: "/api/internal/codex-responses-ws", limit: 17 * 1024 * 1024, exactPath: true },
+   {
+     prefix: "/api/modality-bridge/video/extract",
+     limit: MAX_BODY_BYTES_VIDEO_BRIDGE_BROKER,
 diff --git a/src/sse/handlers/chat.ts b/src/sse/handlers/chat.ts
 index bcea3f9..7801785 100644
 --- a/src/sse/handlers/chat.ts
@@ -2549,7 +2567,7 @@ index 6932ec7..fe5f91a 100644
      !isChatGptWebBridgeFailure(provider, result.error) &&
      !isLocalExecutionError(result.error) &&
 diff --git a/src/sse/services/auth.ts b/src/sse/services/auth.ts
-index 941b5658389dfbdafafedd9bf5319bdc905f1142..e75e5a1a14473f4bdeedabd7c9c07f4052c13a2c 100644
+index 941b565..e75e5a1 100644
 --- a/src/sse/services/auth.ts
 +++ b/src/sse/services/auth.ts
 @@ -1717,9 +1717,17 @@ export async function getProviderCredentials(
@@ -2586,7 +2604,7 @@ index 941b5658389dfbdafafedd9bf5319bdc905f1142..e75e5a1a14473f4bdeedabd7c9c07f40
        if (a.authType !== "oauth" || b.authType !== "oauth") return 0;
        const priorityDelta = (a.priority || 999) - (b.priority || 999);
 diff --git a/src/sse/services/codexWsLease.ts b/src/sse/services/codexWsLease.ts
-index 0f91e3cb9a25e7969b9886796b79d5b699d8a124..898c31679516cb760bd1cf7d2a4c01ff43c0ac4d 100644
+index 0f91e3c..898c316 100644
 --- a/src/sse/services/codexWsLease.ts
 +++ b/src/sse/services/codexWsLease.ts
 @@ -4,7 +4,7 @@ import {
@@ -2637,7 +2655,7 @@ index 0f91e3cb9a25e7969b9886796b79d5b699d8a124..898c31679516cb760bd1cf7d2a4c01ff
  }
  
 diff --git a/src/sse/services/credentialSelectionOptions.ts b/src/sse/services/credentialSelectionOptions.ts
-index 344c5ceab55c65fd45f57b8646facd553ffae364..9c172475a3ba2bbd45c8f9cb647a30e481ef38f0 100644
+index 344c5ce..9c17247 100644
 --- a/src/sse/services/credentialSelectionOptions.ts
 +++ b/src/sse/services/credentialSelectionOptions.ts
 @@ -10,6 +10,8 @@ export interface CredentialSelectionOptions {
@@ -2716,6 +2734,29 @@ index 30ca686..632ff40 100644
 +  }
 +  assert.equal(await prepareProxyField(), undefined, "the next prepare can take a fresh lease");
 +});
+diff --git a/tests/unit/body-size-guard.test.ts b/tests/unit/body-size-guard.test.ts
+index 089b725..08153f3 100644
+--- a/tests/unit/body-size-guard.test.ts
++++ b/tests/unit/body-size-guard.test.ts
+@@ -28,6 +28,18 @@ test("body size guard uses maxBodySizeMb from settings for regular API routes",
+   );
+ });
+ 
++test("native WS bridge admits a full 16 MiB input plus its prepare envelope only on the bridge route", () => {
++  const path = "/api/internal/codex-responses-ws";
++  const settings = { maxBodySizeMb: 10 };
++  const request = (bytes: number) =>
++    new Request(`http://localhost${path}`, { headers: { "content-length": String(bytes) } });
++  const full = request(16 * 1024 * 1024 + 8192);
++  const limit = getBodySizeLimit(path, settings);
++  assert.equal(checkBodySize(full, limit), null);
++  assert.equal(checkBodySize(request(17 * 1024 * 1024 + 1), limit)?.status, 413);
++  assert.equal(checkBodySize(full, getBodySizeLimit(`${path}-other`, settings))?.status, 413);
++});
++
+ test("body size guard keeps dedicated upload limits as lower bounds", () => {
+   assert.equal(
+     getBodySizeLimit("/api/v1/responses", { maxBodySizeMb: 10 }),
 diff --git a/tests/unit/codex-http-proxy-egress.test.ts b/tests/unit/codex-http-proxy-egress.test.ts
 new file mode 100644
 index 0000000..e75ea20
@@ -2956,7 +2997,7 @@ index 0000000..e75ea20
 +  assert.equal(attempts.length, 1, "model quota must prevent another upstream call");
 +});
 diff --git a/tests/unit/codex-responses-ws-custom-tools.test.ts b/tests/unit/codex-responses-ws-custom-tools.test.ts
-index e6b25a004e8eace62f58147a56c5c65bd8b66dc8..99133a5304ac1f44f704eec7343bca9dd1b4cd48 100644
+index e6b25a0..99133a5 100644
 --- a/tests/unit/codex-responses-ws-custom-tools.test.ts
 +++ b/tests/unit/codex-responses-ws-custom-tools.test.ts
 @@ -25,13 +25,8 @@ test.before(async () => {
@@ -3003,7 +3044,7 @@ index e6b25a004e8eace62f58147a56c5c65bd8b66dc8..99133a5304ac1f44f704eec7343bca9d
    const sent: Array<Record<string, unknown>> = [];
    const call = {
 diff --git a/tests/unit/codex-ws-lease-contract.test.ts b/tests/unit/codex-ws-lease-contract.test.ts
-index 99144bdb19c62ca0d3e29651c29e6ea3f1c983dc..379309362b352d223fc7a2161279587a44a44a1b 100644
+index 99144bd..3793093 100644
 --- a/tests/unit/codex-ws-lease-contract.test.ts
 +++ b/tests/unit/codex-ws-lease-contract.test.ts
 @@ -7,7 +7,10 @@
@@ -3267,7 +3308,7 @@ index 99144bdb19c62ca0d3e29651c29e6ea3f1c983dc..379309362b352d223fc7a2161279587a
 +  assert.equal(await expectPrepared(prepare(continuation), connectionId), leaseId);
 +});
 diff --git a/tests/unit/codex-ws-policy-enforcement-6564.test.ts b/tests/unit/codex-ws-policy-enforcement-6564.test.ts
-index 3cf85bc3e0f18995e89bbdf80592d19b32b1f797..0f85366f1fb0ba0903743701eb518d428ca5cff4 100644
+index 3cf85bc..0f85366 100644
 --- a/tests/unit/codex-ws-policy-enforcement-6564.test.ts
 +++ b/tests/unit/codex-ws-policy-enforcement-6564.test.ts
 @@ -17,18 +17,24 @@
@@ -3441,7 +3482,7 @@ index 3cf85bc3e0f18995e89bbdf80592d19b32b1f797..0f85366f1fb0ba0903743701eb518d42
 +  assert.match(rejectedBody.error.message ?? "", /HTTP\/SSE Responses/);
  });
 diff --git a/tests/unit/responses-ws-proxy-compression-parity.test.ts b/tests/unit/responses-ws-proxy-compression-parity.test.ts
-index 013f20299442a37d9ad9b1b8c016cb016c5d04fd..39bba432f8df73b30601935fefd3f9862b83e9d7 100644
+index 013f202..39bba43 100644
 --- a/tests/unit/responses-ws-proxy-compression-parity.test.ts
 +++ b/tests/unit/responses-ws-proxy-compression-parity.test.ts
 @@ -98,6 +98,7 @@ test("#8052: every logical response.create turn on a reused WS should hit the in
@@ -3453,7 +3494,7 @@ index 013f20299442a37d9ad9b1b8c016cb016c5d04fd..39bba432f8df73b30601935fefd3f986
              account: "codex@example.com",
              model: "gpt-5.4-mini",
 diff --git a/tests/unit/responses-ws-proxy-error-sanitization.test.mjs b/tests/unit/responses-ws-proxy-error-sanitization.test.mjs
-index 5b975fceba4d2483f666cd89d1a1506149889447..22f2a96132c69a8854781479da483e37027eda42 100644
+index 5b975fc..22f2a96 100644
 --- a/tests/unit/responses-ws-proxy-error-sanitization.test.mjs
 +++ b/tests/unit/responses-ws-proxy-error-sanitization.test.mjs
 @@ -82,6 +82,7 @@ test(
@@ -3466,10 +3507,10 @@ index 5b975fceba4d2483f666cd89d1a1506149889447..22f2a96132c69a8854781479da483e37
              response: { ...body.response, model: "gpt-5.5" },
 diff --git a/tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs b/tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs
 new file mode 100644
-index 0000000..83a8704
+index 0000000..2aa74f5
 --- /dev/null
 +++ b/tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs
-@@ -0,0 +1,1192 @@
+@@ -0,0 +1,1209 @@
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import { EventEmitter } from "node:events";
@@ -4268,6 +4309,23 @@ index 0000000..83a8704
 +  assert.equal(h.calls.filter((c) => c.action === "release").length, 0);
 +});
 +
++test("restored image input reaches the upstream once without doubling the prepare payload", async (t) => {
++  const image = `data:image/png;base64,${"A".repeat(64 * 1024)}`;
++  const input = [{ role: "user", content: [{ type: "input_image", image_url: image }] }];
++  const sent = [];
++  const h = await harness(t, {
++    prepare: (request) => {
++      // A single input plus the small bridge envelope fits; a second image copy does not.
++      if (Buffer.byteLength(JSON.stringify(request)) > image.length + 4096) return json({}, 413);
++      return json({ ...prepared, response: request.response });
++    },
++    factory: async () => ({ send(frame) { sent.push(JSON.parse(frame)); }, close() {} }),
++  });
++  h.send({ input });
++  await waitFor(() => sent.length > 0 || !h.socket.writable, "prepared image or rejection");
++  assert.deepEqual(sent.map((request) => request.input), [input]);
++});
++
 +test("a first create with previous_response_id is not treated as a known stale continuation", { timeout: 5000 }, async (t) => {
 +  const sent = [];
 +  const h = await harness(t, {
@@ -4663,7 +4721,7 @@ index 0000000..83a8704
 +  });
 +}
 diff --git a/tests/unit/responses-ws-proxy-multi-turn-history.test.ts b/tests/unit/responses-ws-proxy-multi-turn-history.test.ts
-index c7985a6c6b172a1bbab898e58b5a6490a252b001..d3c9151bba9743b34919eae00e4631e01e6be61d 100644
+index c7985a6..d3c9151 100644
 --- a/tests/unit/responses-ws-proxy-multi-turn-history.test.ts
 +++ b/tests/unit/responses-ws-proxy-multi-turn-history.test.ts
 @@ -115,6 +115,7 @@ test("#7388: a reused Responses WebSocket connection logs both of two logical tu
@@ -4675,7 +4733,7 @@ index c7985a6c6b172a1bbab898e58b5a6490a252b001..d3c9151bba9743b34919eae00e4631e0
              account: "codex@example.com",
              model: "gpt-5.4-mini",
 diff --git a/tests/unit/responses-ws-proxy-turn-timing.test.mjs b/tests/unit/responses-ws-proxy-turn-timing.test.mjs
-index de94a9f6055459339833be7bc782eaea6aef941b..3ac09f0c244906f8fd6e8f8cd6ba9cf2bcc46280 100644
+index de94a9f..3ac09f0 100644
 --- a/tests/unit/responses-ws-proxy-turn-timing.test.mjs
 +++ b/tests/unit/responses-ws-proxy-turn-timing.test.mjs
 @@ -48,6 +48,7 @@ test("each turn on a reused connection reports its own duration and first-output
@@ -4687,7 +4745,7 @@ index de94a9f6055459339833be7bc782eaea6aef941b..3ac09f0c244906f8fd6e8f8cd6ba9cf2
            model: "gpt-5.5",
            response: { ...body.response, model: "gpt-5.5", stream: undefined },
 diff --git a/tests/unit/responses-ws-proxy.test.mjs b/tests/unit/responses-ws-proxy.test.mjs
-index 5ca168cc1405f7fb1ddfdde03ed47d580cf0bbd5..d9367fa4356b9e1176604fb76b889aa09d40c032 100644
+index 5ca168c..d9367fa 100644
 --- a/tests/unit/responses-ws-proxy.test.mjs
 +++ b/tests/unit/responses-ws-proxy.test.mjs
 @@ -315,6 +315,8 @@ test("responses ws proxy serializes client frames while upstream prepare is pend
