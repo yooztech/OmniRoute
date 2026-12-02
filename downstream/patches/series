@@ -4,3 +4,4 @@
 0004-fix-agy-share-argon-gemini-quota.patch
 0005-feat-refresh-and-test-after-quota-reset.patch
 0006-fix-codex-ws-lifecycle-diagnostics.patch
+0007-feat-codex-http-request-zstd.patch

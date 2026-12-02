@@ -5,8 +5,8 @@
 `https://github.com/yooztech/OmniRoute`。
 
 当前 `config.json` 固定官方 `v3.8.53` / `191dce8d534ceb56c28a08e71381284a9a87838f`，
-下游 revision 固定为 `6`，镜像名为 `ghcr.io/yooztech/omniroute`。
-`patches/series` 按顺序包含六个补丁：
+下游 revision 固定为 `7`，镜像名为 `ghcr.io/yooztech/omniroute`。
+`patches/series` 按顺序包含七个补丁：
 
 - `0001`：开启连接的“禁用此连接的冷却”后，普通瞬时 Codex／Spark 429 不新增
   作用域冷却或模型锁；明确额度耗尽文本及 Codex 5 小时／7 天用量或已用百分比证据
@@ -34,11 +34,11 @@
   `api_keys.preferred_connections`；226 补齐 `call_logs.requested_service_tier`。
   已运行 fork.1、226 已登记的数据库也会修复 213 账本冲突，保留两列及其值；
   不要手动删除迁移账本或跳过启动前备份。
-- `0004`：Antigravity 已取消独立的 Gemini 4 Argon 周额度，Argon 与 Neon、Hydrogen
-  共用 Gemini 池。Argon 模型按 Gemini 家族加锁、读取旧的 Argon 周窗口，配额页仍保留
-  原分组标签。额度摘要不再返回独立 Argon 分组时视为可用，并移除旧规则写入的
-  `gemini-4*` 排除项，避免所有 Gemini 4 模型被连接级排除；仍禁用 Argon 桶的账号只排除
-  Argon 模型。
+- `0004`：Neon、Hydrogen 使用 Gemini 配额。账号上报独立 Argon 周窗口时，Argon
+  与 Gemini 分开判断耗尽和冷却；确认共享时，按请求模型的窗口和共享额度判断，
+  不用另一个模型已耗尽的专属额度剔除仍可用的候选。重启不因历史窗口恢复已退役的独立池。
+  禁用 Argon 不等于禁用全部 Gemini 4。额度刷新保留同时修改的连接设置和冷却；
+  来源不明的旧 `gemini-4*` 排除项仍保留，需要恢复 Neon/Hydrogen 时可手工移除。
 - `0005`：后台每分钟检查本地额度缓存。若明确的 `resetAt` 已到期，且尚无到期后的额度记录，
   只刷新对应账号；获得新额度数据后立即使用该账号已配置的测试模型发送一条测试消息。
   未配置测试模型、连接停用或刷新失败时不发送；测试消息沿用现有提示词和付费模型限制，可能消耗额度。
@@ -59,6 +59,8 @@
   明确的出口故障不写 Codex 账号冷却；确定未提交的代理故障可等待 3 秒沿原出口重试一次。
   预算耗尽时 WS 桥结束本轮，不主动降级；同一客户端的新请求不能抢在旧租约释放前入场。
   请求已提交且执行状态不明时不重放。
+  仍有代理分配但没有可用成员时，WS 不改用直连。Codex HTTP 经显式代理发送后，
+  若无法确认是否已送达，外层路由也不会换账号或换目标重发。
   空闲上游断开时立即关闭下游、释放租约，不给已完成的请求补记失败。每轮更新的
   `x-codex-turn-metadata` 不触发重连，也不把首次握手的 turn ID 填入后续请求；账号、授权或路由变化仍不复用旧 socket。
   上游被替换或因代理故障退役后，旧链增量不转发，交由客户端在新连接上重建输入。
@@ -70,7 +72,23 @@
   不重放、不主动降级到 HTTP。日志记录关闭码和提交状态，但不向客户端暴露原始关闭原因。
   同一上游 WS 从握手到关闭只持有一个账号名额；每轮重新执行鉴权、模型与账号策略，
   账号不再符合条件时结束会话，不把另一账号的请求发到旧 socket。
+  同一租约中的健康代理池成员不会仅因轮询切换。代理解析重试不再次占用 API key
+  请求次数，也不重新选择账号。重复终态不结束后续轮次，失败或取消的 `response.done`
+  不记成功；延迟的 413 日志重试使用已完成轮次的请求快照。
+  同一 WS 上重叠的 `response.create` 等待前一轮结束，不向正在生成的响应插入 409。
+  空闲时原样转发同一响应的终态别名，不重复记账。
   新 WS 单独竞争名额。显式 `maxConcurrent: 0` 不限并发，未配置时上限为 1。
+  Responses 续轮：启用详细日志的已认证请求可用 `previous_response_id` 和新的工具结果继续。
+  已完成轮次若含加密推理，服务端独立保存该轮完整协议输入和输出，按原顺序重建；日志和导出仍脱敏。
+  私有续轮数据按 API key 隔离、加密落盘，随所属请求记录删除。恢复备份时须保留原存储加密密钥；
+  未配置 `STORAGE_ENCRYPTION_KEY` 的实例须保留数据目录中的 `responses-replay.key`。
+  旧记录若只剩截断或脱敏后的副本、没有可用原文，仍返回 `previous_response_not_found`，不伪造历史。
+  请求日志分别标出上一轮历史重建和本轮断流后的续写；重建历史不代表本轮成功或已有模型输出。
+  Codex 明确拒绝图片输入时返回请求错误，不按 `STREAM_EARLY_EOF` 换账号重试。
+  真正没有错误诊断的提前断流仍按原策略处理。
+- `0007`：Codex OAuth 向 `chatgpt.com/backend-api/codex/responses` 及其 `/compact`
+  端点发送 HTTP POST 时，用 Zstd 压缩最终 JSON 请求体。直连和代理使用相同的压缩字节；
+  不删减上下文，不改变 WebSocket、超时或重试策略。
 
 官方 3.8.53 已包含 PR #18778 的内部重试 turn guard，继续沿用官方实现。
 日志去重沿用官方的 attempt generation 与持久化关联机制，并补齐旧版持久化行优先和
@@ -166,12 +184,12 @@ GitHub Actions 仅在镜像发布 job 授予 `contents: read` 与 `packages: wri
 首次发布后还应检查 GHCR package 的可见性和仓库访问权限，不能假定镜像自动公开。
 官方 Dockerfile 的基础镜像仍可能来自公共镜像仓库；GHCR 登录不保证消除其拉取限流。
 
-镜像版本标签为 `3.8.53-fork.6` 和
-`sha-191dce8d534c-fork.6`（随配置中的版本、commit、revision 更新），不发布 `latest`。
-同时发布 `3.8.53-fork.6-<工具仓库HEAD前12位>` 来源标签；OCI revision label 记录工具仓库完整 HEAD，
+镜像版本标签为 `3.8.53-fork.7` 和
+`sha-191dce8d534c-fork.7`（随配置中的版本、commit、revision 更新），不发布 `latest`。
+同时发布 `3.8.53-fork.7-<工具仓库HEAD前12位>` 来源标签；OCI revision label 记录工具仓库完整 HEAD，
 额外 label 记录官方 SHA、tag 和补丁序列。应从已提交的工具和补丁构建，避免未提交内容缺少来源记录。
 同一配置的版本标签可以被再次构建覆盖，因此部署时应锁定发布所得 digest，
-并保留构建来源元数据。维护当前 `0006` 补丁时覆盖 `fork.6`，不递增 fork 版本。
+并保留构建来源元数据。
 多架构推送的目标为 `linux/amd64,linux/arm64`；不要把本地单平台构建当作多架构发布验证。
 
 `.github/workflows/downstream-image.yml` 在 main 上的 downstream 文件或本工作流变更时运行，

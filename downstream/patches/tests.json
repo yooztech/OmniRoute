@@ -207,6 +207,11 @@
             "--test",
             "--test-force-exit",
             "tests/unit/services/antigravityQuotaFamily.test.ts",
+            "tests/unit/generic-quota-fetcher.test.ts",
+            "tests/unit/rate-limit-long-body-retry-lockout.test.ts",
+            "tests/unit/antigravity-429-quota-cooldown.test.ts",
+            "tests/unit/quota-availability-saved-family.test.ts",
+            "tests/unit/combo/quota-weighted-strategy.test.ts",
             "tests/unit/quota-availability-family-pools.test.ts",
             "tests/unit/antigravity-family-auto-sync-default.test.ts",
             "tests/unit/antigravity-family-cooldown-reader.test.ts",
@@ -276,6 +281,47 @@
     "0006-fix-codex-ws-lifecycle-diagnostics.patch": {
       "regression": [
         {
+          "name": "responses-lossless-continuation-two-turn",
+          "argv": [
+            "node",
+            "--import",
+            "tsx/esm",
+            "--import",
+            "./open-sse/utils/setupPolyfill.ts",
+            "--import",
+            "./tests/_setup/isolateDataDir.ts",
+            "--test",
+            "--test-force-exit",
+            "--test-name-pattern=responses route (never replays a truncated PNG|reconstructs encrypted reasoning)",
+            "tests/integration/chat-pipeline.test.ts"
+          ],
+          "env": {
+            "DISABLE_SQLITE_AUTO_BACKUP": "true"
+          }
+        },
+        {
+          "name": "codex-image-validation-and-routing",
+          "argv": [
+            "node",
+            "--import",
+            "tsx/esm",
+            "--import",
+            "./open-sse/utils/setupPolyfill.ts",
+            "--import",
+            "./tests/_setup/isolateDataDir.ts",
+            "--test",
+            "--test-force-exit",
+            "--test-concurrency=2",
+            "tests/integration/codex-image-rejection.test.ts",
+            "tests/unit/stream-readiness-codex-image-rejection.test.ts",
+            "tests/unit/empty-retry-credential-rollback-14715.test.ts",
+            "tests/unit/codex-image-input-admission.test.ts"
+          ],
+          "env": {
+            "DISABLE_SQLITE_AUTO_BACKUP": "true"
+          }
+        },
+        {
           "name": "codex-ws-lifecycle-diagnostics",
           "argv": [
             "node",
@@ -313,8 +359,20 @@
             "./tests/_setup/isolateDataDir.ts",
             "--test",
             "--test-concurrency=2",
+            "tests/unit/responses-continuation-store.test.ts",
+            "tests/unit/db/responses-replay-state.test.ts",
+            "tests/unit/chatcore-attempt-logging.test.ts",
+            "tests/unit/responses-json-to-sse-13033.test.ts",
+            "tests/unit/db-detailed-logs.test.ts",
+            "tests/unit/resilience-actions-badges.test.ts",
+            "tests/unit/chat-previous-response-id-preserve-mode.test.ts",
+            "tests/unit/request-logger-bounded-clone.test.ts",
+            "tests/unit/stream-readiness-replay-rejection-16364.test.ts",
+            "tests/unit/stream-readiness-safety-stop-17049.test.ts",
             "tests/unit/proxyfetch-transport-cause-code.test.ts",
             "tests/unit/proxyfetch-undici-retry.test.ts",
+            "tests/unit/proxy-pool-rotation-6365.test.ts",
+            "tests/unit/proxy-pool-chat-path-rotation-13575.test.ts",
             "tests/unit/codex-same-account-transport-retry-9708.test.ts",
             "tests/unit/responses-ws-proxy.test.mjs",
             "tests/unit/responses-ws-proxy-error-sanitization.test.mjs",
@@ -326,6 +384,86 @@
             "tests/unit/sse-auth-codex-account-pool.test.ts",
             "tests/unit/responses-ws-proxy-turn-timing.test.mjs",
             "tests/unit/responses-ws-proxy-multi-turn-history.test.ts"
+          ]
+        }
+      ]
+    },
+    "0007-feat-codex-http-request-zstd.patch": {
+      "regression": [
+        {
+          "name": "codex-http-zstd-wire",
+          "argv": [
+            "node",
+            "--import",
+            "tsx/esm",
+            "--import",
+            "./open-sse/utils/setupPolyfill.ts",
+            "--import",
+            "./tests/_setup/isolateDataDir.ts",
+            "--test",
+            "tests/unit/codex-http-request-zstd.test.ts"
+          ]
+        }
+      ],
+      "related": [
+        {
+          "name": "codex-http-wire-consumers",
+          "argv": [
+            "node",
+            "--import",
+            "tsx/esm",
+            "--import",
+            "./open-sse/utils/setupPolyfill.ts",
+            "--import",
+            "./tests/_setup/isolateDataDir.ts",
+            "--test",
+            "--test-force-exit",
+            "--test-concurrency=4",
+            "tests/unit/chat-context-relay.test.ts",
+            "tests/unit/chatcore-codex-account-pool.test.ts",
+            "tests/unit/chatcore-sanitization.test.ts",
+            "tests/unit/chatcore-translation-paths.test.ts",
+            "tests/unit/chatcore/claude-codex-effort-18746.test.ts",
+            "tests/unit/codex-fingerprint-convergence.test.ts",
+            "tests/unit/codex-gpt6-sol-luna.test.ts",
+            "tests/unit/codex-gpt61-sol.test.ts",
+            "tests/unit/codex-http-proxy-egress.test.ts",
+            "tests/unit/codex-image-input-admission.test.ts",
+            "tests/unit/codex-prompt-cache-key-scope.test.ts",
+            "tests/unit/codex-reasoning-replay-retry.test.ts",
+            "tests/unit/codex-sol-original-reference.test.ts",
+            "tests/unit/codex-stream-false.test.ts",
+            "tests/unit/executor-codex-gpt56-lite-ultra.test.ts",
+            "tests/unit/executor-codex-gpt56.test.ts",
+            "tests/unit/executor-codex-responses-lite-translated-path.test.ts",
+            "tests/unit/executor-codex.test.ts",
+            "tests/unit/gpt61-sol-catalog.test.ts",
+            "tests/unit/upstream-http-attempt-rows.test.ts",
+            "tests/unit/valid-empty-stop-dispatch-16072.test.ts",
+            "tests/integration/api-key-codex-service-mode.test.ts",
+            "tests/integration/chat-pipeline.test.ts",
+            "tests/integration/codex-chat-reasoning-http-e2e.test.ts",
+            "tests/integration/codex-claude-combo-signature-15534.test.ts",
+            "tests/integration/reasoning-routing-reliability.test.ts"
+          ],
+          "env": {
+            "DISABLE_SQLITE_AUTO_BACKUP": "true",
+            "INITIAL_PASSWORD": "test-codex-wire"
+          }
+        },
+        {
+          "name": "codex-http-public-model-catalog",
+          "argv": [
+            "node",
+            "--import",
+            "tsx/esm",
+            "--import",
+            "./open-sse/utils/setupPolyfill.ts",
+            "--import",
+            "./tests/_setup/isolateDataDir.ts",
+            "--test",
+            "--test-force-exit",
+            "tests/unit/codex-discovered-reasoning.test.ts"
           ]
         }
       ]

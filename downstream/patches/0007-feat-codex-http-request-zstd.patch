@@ -1,0 +1,1031 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yooztech <service@yooztech.com>
+Date: Wed, 02 Dec 2026 15:19:10 +0800
+Subject: [PATCH] feat(codex): compress OAuth Responses HTTP requests with Zstd
+
+Encode the serialized JSON at dispatch so redirects and rewritten retries
+use the appropriate body for each destination. Preserve WebSocket frames,
+request logs and existing proxy replay policy.
+
+diff --git a/open-sse/executors/dispatchPin.ts b/open-sse/executors/dispatchPin.ts
+index b49778b663..2476a7f10b 100644
+--- a/open-sse/executors/dispatchPin.ts
++++ b/open-sse/executors/dispatchPin.ts
+@@ -1,3 +1,5 @@
++import { promisify } from "node:util";
++import { zstdCompress } from "node:zlib";
+ import { isLocalProvider, isSelfHostedChatProvider } from "@/shared/constants/providers";
+ import {
+   parseAndValidateNonMetadataUrl,
+@@ -58,7 +60,12 @@ export function canGuardDirectConnection(provider: string, url: string): boolean
+   }
+ }
+ 
+-type DispatchCredentials = { providerSpecificData?: { baseUrl?: unknown } } | null;
++type DispatchCredentials = {
++  accessToken?: string;
++  providerSpecificData?: { baseUrl?: unknown };
++} | null;
++
++const compressZstd = promisify(zstdCompress);
+ 
+ /**
+  * `fetch(url, init)` for provider dispatch, with a connect-time DNS-rebinding guard
+@@ -89,13 +96,42 @@ export function dispatchGuarded(
+   return dispatchFollowingRedirects(provider, url, init, credentials);
+ }
+ 
+-function dispatchOnce(
++async function dispatchOnce(
+   provider: string,
+   url: string,
+   init: RequestInit,
+   credentials: DispatchCredentials | undefined,
+   isRedirectHop: boolean
+ ): Promise<Response> {
++  if (
++    provider === "codex" &&
++    credentials?.accessToken &&
++    init.method === "POST" &&
++    typeof init.body === "string"
++  ) {
++    const { origin, pathname } = new URL(url);
++    if (
++      origin === "https://chatgpt.com" &&
++      (pathname === "/backend-api/codex/responses" ||
++        pathname === "/backend-api/codex/responses/compact")
++    ) {
++      // Encode this hop's final JSON, not the object used by validation, logs or a rewritten retry.
++      init.signal?.throwIfAborted();
++      const body = await compressZstd(init.body);
++      init.signal?.throwIfAborted();
++      // The Codex fingerprint also preserves the case and order of unrelated headers.
++      const headers =
++        init.headers instanceof Headers || Array.isArray(init.headers)
++          ? Object.fromEntries(new Headers(init.headers))
++          : { ...init.headers };
++      for (const name of Object.keys(headers)) {
++        const lower = name.toLowerCase();
++        if (lower === "content-length" || lower === "content-encoding") delete headers[name];
++      }
++      headers["Content-Encoding"] = "zstd";
++      init = { ...init, headers, body };
++    }
++  }
+   const override = credentials?.providerSpecificData?.baseUrl;
+   const guard = getProviderValidationGuard();
+   if (
+diff --git a/tests/integration/api-key-codex-service-mode.test.ts b/tests/integration/api-key-codex-service-mode.test.ts
+index 91eace8af0..6f7e1f29d8 100644
+--- a/tests/integration/api-key-codex-service-mode.test.ts
++++ b/tests/integration/api-key-codex-service-mode.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ import { readFileSync } from "node:fs";
+@@ -101,7 +102,7 @@ test.beforeEach(async () => {
+   firstConnectionId = String(connection.id);
+   globalThis.fetch = async (url, init: RequestInit = {}) => {
+     assert.match(String(url), /chatgpt\.com\/backend-api\/codex\/responses/);
+-    calls.push(JSON.parse(String(init.body)) as RecordedBody);
++    calls.push(JSON.parse(readWireBody(init)) as RecordedBody);
+     return new Response(
+       "data: " +
+         JSON.stringify({
+@@ -264,7 +265,7 @@ test("service mode: retries retain force and unsupported tiers never downgrade s
+   let attempts = 0;
+   globalThis.fetch = async (url, init: RequestInit = {}) => {
+     attempts++;
+-    assert.equal(JSON.parse(String(init.body)).service_tier, "default");
++    assert.equal(JSON.parse(readWireBody(init)).service_tier, "default");
+     if (attempts === 1)
+       return Response.json({ error: { message: "Retry fixture" } }, { status: 429 });
+     return success(url, init);
+@@ -284,7 +285,7 @@ test("service mode: retries retain force and unsupported tiers never downgrade s
+   setGlobalAutoLearnEnabled(true);
+   globalThis.fetch = async (_url, init: RequestInit = {}) => {
+     attempts++;
+-    assert.equal(JSON.parse(String(init.body)).service_tier, "default");
++    assert.equal(JSON.parse(readWireBody(init)).service_tier, "default");
+     return Response.json(
+       { error: { message: "Unsupported parameter: service_tier" } },
+       { status: 400 }
+diff --git a/tests/integration/chat-pipeline.test.ts b/tests/integration/chat-pipeline.test.ts
+index 3027c72c1b..7a3a760d62 100644
+--- a/tests/integration/chat-pipeline.test.ts
++++ b/tests/integration/chat-pipeline.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ import fs from "node:fs";
+@@ -541,7 +542,7 @@ test("chat pipeline handles OpenAI passthrough with valid API key auth", async (
+       url: String(url),
+       method: init.method || "GET",
+       headers: toPlainHeaders(init.headers),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     return buildOpenAIResponse("OpenAI passthrough");
+   };
+@@ -611,7 +612,7 @@ test("#11884 chat pipeline sends a custom node's edited Chat API type upstream",
+       url: String(url),
+       method: init.method || "GET",
+       headers: toPlainHeaders(init.headers),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     };
+     fetchCalls.push(call);
+     if (!call.url.startsWith(baseUrl)) {
+@@ -661,7 +662,7 @@ test("chat pipeline persists Codex responses cache and reasoning tokens to call
+     fetchCalls.push({
+       url: String(url),
+       headers: toPlainHeaders(init.headers),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     return buildOpenAIResponsesSSE();
+   };
+@@ -719,7 +720,7 @@ test("chat pipeline applies Codex OAuth fingerprint and priority tier inside com
+   globalThis.fetch = async (_url, init: RequestInit = {}) => {
+     fetchCalls.push({
+       headers: toPlainHeaders(init.headers),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     return buildOpenAIResponsesSSE({ text: "combo priority ok", model: "gpt-5.5" });
+   };
+@@ -764,8 +765,8 @@ test("chat pipeline applies Codex CLI fingerprint to OAuth responses requests",
+     fetchCalls.push({
+       url: String(url),
+       headers: toPlainHeaders(init.headers),
+-      bodyString: String(init.body || ""),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      bodyString: readWireBody(init),
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     return buildOpenAIResponsesSSE({ text: "fingerprint ok" });
+   };
+@@ -856,7 +857,7 @@ test("chat pipeline fails closed on an unresolvable previous_response_id and kee
+     fetchCalls.push({
+       url: String(url),
+       headers: toPlainHeaders(init.headers),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     return buildOpenAIResponsesSSE({ text: "stateless responses ok", model: "gpt-5.5" });
+   };
+@@ -987,7 +988,11 @@ test("responses route never replays a truncated PNG and still continues lossless
+       .getDbInstance()
+       .prepare("SELECT detail_state FROM call_logs WHERE response_id = ?")
+       .get(firstId);
+-    assert.deepEqual(row, { detail_state: "ready" }, "the first response must have a real artifact");
++    assert.deepEqual(
++      row,
++      { detail_state: "ready" },
++      "the first response must have a real artifact"
++    );
+ 
+     const delta = [
+       {
+@@ -1005,7 +1010,11 @@ test("responses route never replays a truncated PNG and still continues lossless
+     );
+     const secondBody = await second.json();
+     if (label === "large-png") {
+-      assert.equal(secondBody.error?.code, "previous_response_not_found", JSON.stringify(secondBody));
++      assert.equal(
++        secondBody.error?.code,
++        "previous_response_not_found",
++        JSON.stringify(secondBody)
++      );
+       assert.equal(second.status, 400);
+       assert.equal(calls.length, 1, "never send a clipped image or a text-only reconstruction");
+     } else {
+@@ -1033,7 +1042,7 @@ test("chat pipeline preserve mode forwards previous_response_id for responses re
+     fetchCalls.push({
+       url: String(url),
+       headers: toPlainHeaders(init.headers),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     return buildOpenAIResponsesSSE({ text: "preserve responses ok", model: "gpt-5.5" });
+   };
+@@ -1065,7 +1074,7 @@ test("chat pipeline treats Codex /responses/compact as non-streaming JSON", asyn
+     fetchCalls.push({
+       url: String(url),
+       headers: toPlainHeaders(init.headers),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     return buildOpenAIResponsesJson();
+   };
+@@ -1107,7 +1116,7 @@ test("chat pipeline serves repeated /v1/responses requests as MISS then HIT and
+     fetchCalls.push({
+       url: String(url),
+       headers: toPlainHeaders(init.headers),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     return buildOpenAIResponsesSSE({
+       text: "cached semantic response",
+@@ -1197,7 +1206,7 @@ test("chat pipeline translates OpenAI requests to Claude and returns OpenAI-shap
+     fetchCalls.push({
+       url: String(url),
+       headers: toPlainHeaders(init.headers),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     return buildClaudeResponse("Claude translated reply");
+   };
+@@ -1231,7 +1240,7 @@ test("chat pipeline translates OpenAI requests to Gemini and returns OpenAI-shap
+     fetchCalls.push({
+       url: String(url),
+       headers: toPlainHeaders(init.headers),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     return buildGeminiResponse("Gemini translated reply");
+   };
+@@ -1265,7 +1274,7 @@ test("chat pipeline translates Claude-format requests into OpenAI upstream and b
+     fetchCalls.push({
+       url: String(url),
+       headers: toPlainHeaders(init.headers),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     return buildOpenAIResponse("OpenAI answered Claude client");
+   };
+@@ -1643,7 +1652,7 @@ test("chat pipeline injects memory context before sending the upstream request",
+   globalThis.fetch = async (url, init: RequestInit = {}) => {
+     fetchCalls.push({
+       url: String(url),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     return buildOpenAIResponse("Memory-aware reply");
+   };
+@@ -1711,7 +1720,7 @@ test("chat pipeline injects skills into tools and intercepts tool calls with ski
+   globalThis.fetch = async (url, init: RequestInit = {}) => {
+     fetchCalls.push({
+       url: String(url),
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     });
+     // #9058: the upstream echoes back exactly the tool name it was given — the
+     // provider-safe encoded one — so this also exercises decodeSkillToolName()
+diff --git a/tests/integration/codex-chat-reasoning-http-e2e.test.ts b/tests/integration/codex-chat-reasoning-http-e2e.test.ts
+index 28bea94534..96cec3b931 100644
+--- a/tests/integration/codex-chat-reasoning-http-e2e.test.ts
++++ b/tests/integration/codex-chat-reasoning-http-e2e.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ import fs from "node:fs";
+@@ -245,7 +246,9 @@ test("chat completions streams Codex Responses reasoning through real route HTTP
+       recorded.push({
+         url: request.url,
+         method: request.method,
+-        body: JSON.parse(await request.text()) as Record<string, unknown>,
++        body: JSON.parse(
++          readWireBody({ body: Buffer.from(await request.arrayBuffer()), headers: request.headers })
++        ) as Record<string, unknown>,
+       });
+       return new Response(mockResponsesSse(), {
+         status: 200,
+diff --git a/tests/integration/codex-claude-combo-signature-15534.test.ts b/tests/integration/codex-claude-combo-signature-15534.test.ts
+index 3890dadf5d..a21b2b9467 100644
+--- a/tests/integration/codex-claude-combo-signature-15534.test.ts
++++ b/tests/integration/codex-claude-combo-signature-15534.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ 
+@@ -186,7 +187,7 @@ test("#15534 real path: codex encrypted reasoning never sends a signed thinking
+   const upstream: UpstreamCapture[] = [];
+   globalThis.fetch = async (url, init = {}) => {
+     const target = String(url);
+-    const text = typeof init.body === "string" ? init.body : "";
++    const text = readWireBody(init);
+     let parsed: OutboundBody | null = null;
+     try {
+       parsed = text ? JSON.parse(text) : null;
+diff --git a/tests/integration/reasoning-routing-reliability.test.ts b/tests/integration/reasoning-routing-reliability.test.ts
+index ef09e00729..847f43b289 100644
+--- a/tests/integration/reasoning-routing-reliability.test.ts
++++ b/tests/integration/reasoning-routing-reliability.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ import { createChatPipelineHarness } from "./_chatPipelineHarness.ts";
+@@ -27,7 +28,7 @@ test.beforeEach(async () => {
+   firstConnectionId = String(connection.id);
+   globalThis.fetch = async (url, init: RequestInit = {}) => {
+     assert.match(String(url), /chatgpt\.com\/backend-api\/codex\/responses/);
+-    calls.push(JSON.parse(String(init.body)) as RecordedBody);
++    calls.push(JSON.parse(readWireBody(init)) as RecordedBody);
+     return new Response(
+       "data: " +
+         JSON.stringify({
+@@ -225,7 +226,7 @@ test("reliable reasoning: fallback attempts retain the forced effort", async ()
+   await forceLow("fallback-combo", key.id);
+   const successFetch = globalThis.fetch;
+   globalThis.fetch = async (url, init: RequestInit = {}) => {
+-    const body = JSON.parse(String(init.body)) as RecordedBody;
++    const body = JSON.parse(readWireBody(init)) as RecordedBody;
+     if (body.model === "gpt-5.6-luna") {
+       calls.push(body);
+       return new Response(JSON.stringify({ error: { message: "Fixture unavailable" } }), {
+@@ -363,7 +364,7 @@ test("reliable reasoning: native Anthropic applies effort without OpenAI wire fi
+   const key = await h.seedApiKey();
+   await forceLow("anthropic/claude-sonnet-4-6", key.id);
+   globalThis.fetch = async (_url, init: RequestInit = {}) => {
+-    calls.push(JSON.parse(String(init.body)));
++    calls.push(JSON.parse(readWireBody(init)));
+     return h.buildClaudeResponse("ok");
+   };
+   const response = await h.handleChat(
+diff --git a/tests/unit/chat-context-relay.test.ts b/tests/unit/chat-context-relay.test.ts
+index 93daf66e56..86e6a10df4 100644
+--- a/tests/unit/chat-context-relay.test.ts
++++ b/tests/unit/chat-context-relay.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ 
+@@ -129,7 +130,7 @@ test("handleChat generates and injects context-relay handoffs across Codex accou
+       return authHeader === "Bearer token-a" ? buildQuotaResponse(87) : buildQuotaResponse(20);
+     }
+ 
+-    const body = init.body ? JSON.parse(String(init.body)) : {};
++    const body = init.body ? JSON.parse(readWireBody(init)) : {};
+     const serializedBody = JSON.stringify(body);
+     const isSummaryRequest =
+       body._omnirouteInternalRequest === "context-handoff" ||
+@@ -243,7 +244,7 @@ test("handleChat injects context-relay handoffs during live failover for Respons
+       return authHeader === "Bearer token-a" ? buildQuotaResponse(87) : buildQuotaResponse(20);
+     }
+ 
+-    const body = init.body ? JSON.parse(String(init.body)) : {};
++    const body = init.body ? JSON.parse(readWireBody(init)) : {};
+     const serializedBody = JSON.stringify(body);
+     const isSummaryRequest =
+       body._omnirouteInternalRequest === "context-handoff" ||
+diff --git a/tests/unit/chatcore-codex-account-pool.test.ts b/tests/unit/chatcore-codex-account-pool.test.ts
+index bbacc2f4f4..98f7143c0e 100644
+--- a/tests/unit/chatcore-codex-account-pool.test.ts
++++ b/tests/unit/chatcore-codex-account-pool.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ // @ts-nocheck
+ import test from "node:test";
+ import assert from "node:assert/strict";
+@@ -97,7 +98,7 @@ async function invokeChatCore({
+       url: String(url),
+       method: init.method || "GET",
+       headers,
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     };
+     calls.push(captured);
+     return responseFactory(captured, calls);
+diff --git a/tests/unit/chatcore-sanitization.test.ts b/tests/unit/chatcore-sanitization.test.ts
+index 85309bbf0c..d40552c121 100644
+--- a/tests/unit/chatcore-sanitization.test.ts
++++ b/tests/unit/chatcore-sanitization.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ import fs from "node:fs";
+@@ -113,7 +114,7 @@ async function invokeChatCore({
+       !String(accept).includes("json"));
+ 
+   globalThis.fetch = async (url, init = {}) => {
+-    const parsedBody = init.body ? JSON.parse(String(init.body)) : null;
++    const parsedBody = init.body ? JSON.parse(readWireBody(init)) : null;
+     const captured = {
+       url: String(url),
+       method: init.method || "GET",
+diff --git a/tests/unit/chatcore-translation-paths.test.ts b/tests/unit/chatcore-translation-paths.test.ts
+index 94bf647e74..eb37f8c33c 100644
+--- a/tests/unit/chatcore-translation-paths.test.ts
++++ b/tests/unit/chatcore-translation-paths.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ // @ts-nocheck
+ import test from "node:test";
+ import assert from "node:assert/strict";
+@@ -390,7 +391,7 @@ async function invokeChatCore({
+       url: String(url),
+       method: init.method || "GET",
+       headers,
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     };
+     calls.push(captured);
+ 
+@@ -492,7 +493,7 @@ test("chatCore times out upstream execution before provider response headers", a
+   const upstreamBodies: any[] = [];
+   globalThis.fetch = async (_url, init = {}) => {
+     if (init.signal instanceof AbortSignal) fetchSignals.push(init.signal);
+-    if (init.body) upstreamBodies.push(JSON.parse(String(init.body)));
++    if (init.body) upstreamBodies.push(JSON.parse(readWireBody(init)));
+     return new Promise(() => {});
+   };
+ 
+diff --git a/tests/unit/chatcore/claude-codex-effort-18746.test.ts b/tests/unit/chatcore/claude-codex-effort-18746.test.ts
+index ec418c3bb5..5568e8a1e8 100644
+--- a/tests/unit/chatcore/claude-codex-effort-18746.test.ts
++++ b/tests/unit/chatcore/claude-codex-effort-18746.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../../helpers/readWireBody.ts";
+ import assert from "node:assert/strict";
+ import fs from "node:fs";
+ import os from "node:os";
+@@ -34,8 +35,8 @@ const mockFetch: typeof globalThis.fetch = async (url, init) => {
+   // Never delegate to real fetch, including unexpected startup/provider requests.
+   assert.equal(String(url), "https://chatgpt.com/backend-api/codex/responses");
+   assert.equal(init?.method, "POST");
+-  assert.equal(typeof init?.body, "string");
+-  const parsed: unknown = JSON.parse(String(init.body));
++  assert.ok(init?.body);
++  const parsed: unknown = JSON.parse(readWireBody(init));
+   captured.push(wireSchema.parse(parsed));
+   const response = {
+     id: "resp_18746",
+diff --git a/tests/unit/codex-discovered-reasoning.test.ts b/tests/unit/codex-discovered-reasoning.test.ts
+index 8b8819c5b0..eb4550eb1f 100644
+--- a/tests/unit/codex-discovered-reasoning.test.ts
++++ b/tests/unit/codex-discovered-reasoning.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import assert from "node:assert/strict";
+ import fs from "node:fs";
+ import os from "node:os";
+@@ -114,7 +115,7 @@ async function capture(model: string, body: Record<string, unknown> = {}) {
+   const captured: Array<{ model: string; reasoning: { effort: string } }> = [];
+   const originalFetch = globalThis.fetch;
+   globalThis.fetch = async (_url, init) => {
+-    captured.push(JSON.parse(String(init?.body)));
++    captured.push(JSON.parse(readWireBody(init)));
+     return new Response(JSON.stringify({ id: "resp_test", object: "response" }), {
+       headers: { "Content-Type": "application/json" },
+     });
+@@ -168,7 +169,7 @@ test("chat route preserves the declared native max through Responses translation
+   const captured: Array<{ model: string; reasoning: { effort: string } }> = [];
+   globalThis.fetch = async (url, init) => {
+     assert.equal(String(url), "https://chatgpt.com/backend-api/codex/responses");
+-    captured.push(JSON.parse(String(init?.body)));
++    captured.push(JSON.parse(readWireBody(init)));
+     const response = {
+       id: "resp_test",
+       object: "response",
+diff --git a/tests/unit/codex-fingerprint-convergence.test.ts b/tests/unit/codex-fingerprint-convergence.test.ts
+index 5e44d350b9..282fcbc4e1 100644
+--- a/tests/unit/codex-fingerprint-convergence.test.ts
++++ b/tests/unit/codex-fingerprint-convergence.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ 
+@@ -189,7 +190,7 @@ test("Codex HTTP off mode preserves original identity headers and body metadata"
+   let upstreamBody: Record<string, unknown> = {};
+   globalThis.fetch = async (_url, init) => {
+     upstreamHeaders = new Headers(init?.headers);
+-    upstreamBody = JSON.parse(String(init?.body || "{}"));
++    upstreamBody = JSON.parse(readWireBody(init) || "{}");
+     return new Response(JSON.stringify({ id: "resp-off", object: "response" }), {
+       status: 200,
+       headers: { "Content-Type": "application/json" },
+diff --git a/tests/unit/codex-gpt6-sol-luna.test.ts b/tests/unit/codex-gpt6-sol-luna.test.ts
+index 1504ad5043..179f8cc58b 100644
+--- a/tests/unit/codex-gpt6-sol-luna.test.ts
++++ b/tests/unit/codex-gpt6-sol-luna.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ 
+@@ -77,7 +78,7 @@ async function runResponsesLiteRequest(model: string): Promise<Record<string, un
+   const originalFetch = globalThis.fetch;
+   const captured: Record<string, unknown>[] = [];
+   globalThis.fetch = async (_url, init) => {
+-    captured.push(JSON.parse(String(init?.body || "{}")));
++    captured.push(JSON.parse(readWireBody(init) || "{}"));
+     return new Response(JSON.stringify({ id: "resp_lite", object: "response" }), {
+       status: 200,
+       headers: { "Content-Type": "application/json" },
+diff --git a/tests/unit/codex-gpt61-sol.test.ts b/tests/unit/codex-gpt61-sol.test.ts
+index a11a63ad3d..e35739d6a5 100644
+--- a/tests/unit/codex-gpt61-sol.test.ts
++++ b/tests/unit/codex-gpt61-sol.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ import semver from "semver";
+@@ -54,7 +55,7 @@ async function runResponsesLiteRequest(model: string): Promise<Record<string, un
+   const originalFetch = globalThis.fetch;
+   const captured: Record<string, unknown>[] = [];
+   globalThis.fetch = async (_url: RequestInfo | URL, init?: RequestInit) => {
+-    captured.push(JSON.parse(String(init?.body || "{}")));
++    captured.push(JSON.parse(readWireBody(init) || "{}"));
+     return new Response(JSON.stringify({ id: "resp_lite", object: "response" }), {
+       status: 200,
+       headers: { "Content-Type": "application/json" },
+diff --git a/tests/unit/codex-image-input-admission.test.ts b/tests/unit/codex-image-input-admission.test.ts
+index c55404dd0c..4bc7ebe38e 100644
+--- a/tests/unit/codex-image-input-admission.test.ts
++++ b/tests/unit/codex-image-input-admission.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import assert from "node:assert/strict";
+ import { randomUUID } from "node:crypto";
+ import test from "node:test";
+@@ -50,7 +51,8 @@ process.env.OMNIROUTE_WS_BRIDGE_SECRET = bridgeSecret;
+ const harness = await createChatPipelineHarness("codex-image-admission");
+ const { POST: postChat } = await import("../../src/app/api/v1/chat/completions/route.ts");
+ const { POST: postResponses } = await import("../../src/app/api/v1/responses/route.ts");
+-const { POST: postWsBridge } = await import("../../src/app/api/internal/codex-responses-ws/route.ts");
++const { POST: postWsBridge } =
++  await import("../../src/app/api/internal/codex-responses-ws/route.ts");
+ const { createProviderConnection, getProviderConnectionById } =
+   await import("../../src/lib/db/providers.ts");
+ const { getCodexWsLeaseConnectionId } = await import("../../src/sse/services/codexWsLease.ts");
+@@ -90,7 +92,8 @@ test("Codex validation recognizes only image fields and rejects bad standard bas
+     "data:text/plain;base64,AAAA",
+   ]) {
+     assert.match(
+-      findCodexImageInputError({ input: [user([nativeImage(url)])] }, FORMATS.OPENAI_RESPONSES) ?? "",
++      findCodexImageInputError({ input: [user([nativeImage(url)])] }, FORMATS.OPENAI_RESPONSES) ??
++        "",
+       /^input\[0\]\.content\[0\]\.image_url must be/
+     );
+   }
+@@ -196,7 +199,7 @@ test("HTTP sends valid native and translated image references unchanged", async
+   const forwarded: Array<{ input: JsonRecord[] }> = [];
+   t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+     assert.equal(String(url), "https://chatgpt.com/backend-api/codex/responses");
+-    forwarded.push(JSON.parse(String(options?.body)));
++    forwarded.push(JSON.parse(readWireBody(options)));
+     const event = {
+       type: "response.completed",
+       response: {
+diff --git a/tests/unit/codex-prompt-cache-key-scope.test.ts b/tests/unit/codex-prompt-cache-key-scope.test.ts
+index 31b052567f..a257084336 100644
+--- a/tests/unit/codex-prompt-cache-key-scope.test.ts
++++ b/tests/unit/codex-prompt-cache-key-scope.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ import type { z } from "zod";
+@@ -24,7 +25,7 @@ async function captureUpstream(
+   let body: Record<string, unknown> = {};
+   globalThis.fetch = async (_url, init) => {
+     headers = new Headers(init?.headers);
+-    body = JSON.parse(String(init?.body || "{}"));
++    body = JSON.parse(readWireBody(init) || "{}");
+     return new Response(JSON.stringify({ id: "resp-scope", object: "response" }), {
+       status: 200,
+       headers: { "Content-Type": "application/json" },
+diff --git a/tests/unit/codex-reasoning-replay-retry.test.ts b/tests/unit/codex-reasoning-replay-retry.test.ts
+index 4f8b9c3ee1..35f2a37ff9 100644
+--- a/tests/unit/codex-reasoning-replay-retry.test.ts
++++ b/tests/unit/codex-reasoning-replay-retry.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ /**
+  * Codex rejects replayed reasoning whose encrypted_content this account cannot decrypt
+  * (cross-account / cross-model history, or a combo/account fallback) with HTTP 400. Instead of
+@@ -70,7 +71,7 @@ async function executeAgainst(
+   const originalFetch = globalThis.fetch;
+   const calls: Captured[] = [];
+   globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
+-    calls.push({ body: JSON.parse(String(init?.body ?? "{}")) });
++    calls.push({ body: JSON.parse(readWireBody(init) || "{}") });
+     const next = responses.shift();
+     if (!next) throw new Error("unexpected extra upstream call");
+     return next;
+diff --git a/tests/unit/codex-sol-original-reference.test.ts b/tests/unit/codex-sol-original-reference.test.ts
+index 370d82e330..fd8c4a8f31 100644
+--- a/tests/unit/codex-sol-original-reference.test.ts
++++ b/tests/unit/codex-sol-original-reference.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import assert from "node:assert/strict";
+ import { createHash } from "node:crypto";
+ import fs from "node:fs";
+@@ -100,7 +101,7 @@ test(
+         new Headers(options?.headers).get("authorization"),
+         "Bearer fixture-access-token"
+       );
+-      const body = JSON.parse(String(options?.body));
++      const body = JSON.parse(readWireBody(options));
+       assert.equal(body.model, "gpt-6.1-sol");
+       assert.equal(body.tools[0].action, "edit");
+       const images = body.input[0].content.filter((item) => item.type === "input_image");
+diff --git a/tests/unit/codex-stream-false.test.ts b/tests/unit/codex-stream-false.test.ts
+index 7c111c7bf6..63b3f7bf64 100644
+--- a/tests/unit/codex-stream-false.test.ts
++++ b/tests/unit/codex-stream-false.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ import fs from "node:fs";
+@@ -168,7 +169,7 @@ async function invokeChatCore({
+       url: String(url),
+       method: init.method || "GET",
+       headers,
+-      body: init.body ? JSON.parse(String(init.body)) : null,
++      body: init.body ? JSON.parse(readWireBody(init)) : null,
+     };
+     calls.push(call);
+     return responseFactory(call);
+diff --git a/tests/unit/executor-codex-gpt56-lite-ultra.test.ts b/tests/unit/executor-codex-gpt56-lite-ultra.test.ts
+index f7b5e8a7b0..095c454dd2 100644
+--- a/tests/unit/executor-codex-gpt56-lite-ultra.test.ts
++++ b/tests/unit/executor-codex-gpt56-lite-ultra.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ 
+@@ -21,7 +22,7 @@ async function runLiteRequest(model: string): Promise<Record<string, unknown>[]>
+   const capturedBodies: Record<string, unknown>[] = [];
+ 
+   globalThis.fetch = async (_url, init) => {
+-    capturedBodies.push(JSON.parse(String(init?.body || "{}")));
++    capturedBodies.push(JSON.parse(readWireBody(init) || "{}"));
+     return new Response(JSON.stringify({ id: "resp_lite", object: "response" }), {
+       status: 200,
+       headers: { "Content-Type": "application/json" },
+diff --git a/tests/unit/executor-codex-gpt56.test.ts b/tests/unit/executor-codex-gpt56.test.ts
+index d77b59f63f..7e7bb1ca8f 100644
+--- a/tests/unit/executor-codex-gpt56.test.ts
++++ b/tests/unit/executor-codex-gpt56.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ 
+@@ -118,7 +119,7 @@ test("CodexExecutor.execute disables parallel tool calls for Responses Lite mark
+   const capturedBodies: Record<string, unknown>[] = [];
+ 
+   globalThis.fetch = async (_url, init) => {
+-    capturedBodies.push(JSON.parse(String(init?.body || "{}")));
++    capturedBodies.push(JSON.parse(readWireBody(init) || "{}"));
+     return new Response(JSON.stringify({ id: "resp_lite", object: "response" }), {
+       status: 200,
+       headers: { "Content-Type": "application/json" },
+diff --git a/tests/unit/executor-codex-responses-lite-translated-path.test.ts b/tests/unit/executor-codex-responses-lite-translated-path.test.ts
+index 13283e3a88..d304e65a45 100644
+--- a/tests/unit/executor-codex-responses-lite-translated-path.test.ts
++++ b/tests/unit/executor-codex-responses-lite-translated-path.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ 
+@@ -28,7 +29,7 @@ async function runLiteRequest(body: Record<string, unknown>): Promise<Record<str
+   const capturedBodies: Record<string, unknown>[] = [];
+ 
+   globalThis.fetch = async (_url, init) => {
+-    capturedBodies.push(JSON.parse(String(init?.body || "{}")));
++    capturedBodies.push(JSON.parse(readWireBody(init) || "{}"));
+     return new Response(JSON.stringify({ id: "resp_lite", object: "response" }), {
+       status: 200,
+       headers: { "Content-Type": "application/json" },
+diff --git a/tests/unit/executor-codex.test.ts b/tests/unit/executor-codex.test.ts
+index 06934819c3..d7866b620e 100644
+--- a/tests/unit/executor-codex.test.ts
++++ b/tests/unit/executor-codex.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ 
+@@ -1193,7 +1194,7 @@ test("CodexExecutor.execute adds CLI-like session identity headers without chang
+ 
+   globalThis.fetch = async (_url, init) => {
+     capturedHeaders = new Headers(init?.headers as HeadersInit);
+-    capturedBody = JSON.parse(String(init?.body || "{}"));
++    capturedBody = JSON.parse(readWireBody(init) || "{}");
+     return new Response(JSON.stringify({ id: "resp_identity", object: "response" }), {
+       status: 200,
+       headers: { "Content-Type": "application/json" },
+diff --git a/tests/unit/gpt61-sol-catalog.test.ts b/tests/unit/gpt61-sol-catalog.test.ts
+index 3455f76eef..90e2cb0eab 100644
+--- a/tests/unit/gpt61-sol-catalog.test.ts
++++ b/tests/unit/gpt61-sol-catalog.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ 
+@@ -149,7 +150,7 @@ test("Responses Lite keeps delegation for GPT-6.1 Sol ultra only", async () => {
+     const captured: Record<string, unknown>[] = [];
+     const originalFetch = globalThis.fetch;
+     globalThis.fetch = async (_url, init) => {
+-      captured.push(JSON.parse(String(init?.body || "{}")));
++      captured.push(JSON.parse(readWireBody(init) || "{}"));
+       return new Response(JSON.stringify({ id: "resp_test", object: "response" }), {
+         headers: { "Content-Type": "application/json" },
+       });
+diff --git a/tests/unit/upstream-http-attempt-rows.test.ts b/tests/unit/upstream-http-attempt-rows.test.ts
+index a5dd83a814..d3789cf1cc 100644
+--- a/tests/unit/upstream-http-attempt-rows.test.ts
++++ b/tests/unit/upstream-http-attempt-rows.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import assert from "node:assert/strict";
+ import { randomUUID } from "node:crypto";
+ import { after, afterEach, test } from "node:test";
+@@ -161,7 +162,7 @@ test("Base observes body repair, identical retries and transport fallback with s
+     const bodies: string[] = [];
+     const error = new Error("secret transport diagnostic");
+     globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+-      bodies.push(String(init?.body));
++      bodies.push(readWireBody(init));
+       if (bodies.length === 1) {
+         if (kind === "transport") throw error;
+         return Response.json(
+@@ -338,7 +339,7 @@ test("actual Antigravity fallback preserves an evicted earlier selection and bou
+     )
+       return Response.json({ version: "1.2.3" });
+     sends++;
+-    wireModels.push(JSON.parse(String(init?.body)).model);
++    wireModels.push(JSON.parse(readWireBody(init)).model);
+     return Response.json(
+       { error: { message: "invalid argument" } },
+       { status: sends > 34 ? 400 : 200 }
+@@ -671,12 +672,10 @@ test("actual Antigravity pass-through retains npm-undici response identity", asy
+     // A client that already left aborts the first-event peek (#13125): the final builder rejects
+     // instead of returning a 499, and the caller persists that 499 with no selected send.
+     const result = aborted
+-      ? await assert
+-          .rejects(finalResult, { name: "AbortError" })
+-          .then(() => ({
+-            upstreamHttpSelection: null,
+-            response: new Response("", { status: 499 }),
+-          }))
++      ? await assert.rejects(finalResult, { name: "AbortError" }).then(() => ({
++          upstreamHttpSelection: null,
++          response: new Response("", { status: 499 }),
++        }))
+       : normalizeExecutorResult(await finalResult);
+     const rows = await finish(f, result.upstreamHttpSelection, result.response.status);
+     assert.equal(sends, statuses.length);
+diff --git a/tests/unit/valid-empty-stop-dispatch-16072.test.ts b/tests/unit/valid-empty-stop-dispatch-16072.test.ts
+index c51849cc70..e6090a1687 100644
+--- a/tests/unit/valid-empty-stop-dispatch-16072.test.ts
++++ b/tests/unit/valid-empty-stop-dispatch-16072.test.ts
+@@ -1,3 +1,4 @@
++import { readWireBody } from "../helpers/readWireBody.ts";
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ import fs from "node:fs";
+@@ -47,7 +48,7 @@ await test.describe("#16072 executed empty-terminal contract", async () => {
+       const url = String(input);
+       if (url.includes("/__omniroute_event")) return new Response(null, { status: 204 });
+       assert.equal(url, "https://api.openai.com/v1/chat/completions");
+-      const body = JSON.parse(String(init.body));
++      const body = JSON.parse(readWireBody(init));
+       calls.push({ url, model: body.model });
+       return Response.json({
+         id: "chatcmpl-empty-terminal",
+@@ -168,7 +169,7 @@ await test.describe("#16072 executed empty-terminal contract", async () => {
+     globalThis.fetch = async (input, init = {}) => {
+       const url = String(input);
+       if (url.includes("/__omniroute_event")) return new Response(null, { status: 204 });
+-      const body = JSON.parse(String(init.body));
++      const body = JSON.parse(readWireBody(init));
+       calls.push({ url, model: body.model });
+       assert.equal(
+         url,
+diff --git a/tests/helpers/readWireBody.ts b/tests/helpers/readWireBody.ts
+new file mode 100644
+index 0000000000..dd7b00a79b
+--- /dev/null
++++ b/tests/helpers/readWireBody.ts
+@@ -0,0 +1,10 @@
++import { zstdDecompressSync } from "node:zlib";
++
++/** Decode an intercepted HTTP request body using its actual content encoding. */
++export function readWireBody(init: { body?: unknown; headers?: HeadersInit } | undefined): string {
++  const body = init?.body;
++  if (new Headers(init?.headers).get("content-encoding")?.toLowerCase() === "zstd") {
++    return zstdDecompressSync(body as Buffer).toString("utf8");
++  }
++  return body == null ? "" : String(body);
++}
+diff --git a/tests/unit/codex-http-request-zstd.test.ts b/tests/unit/codex-http-request-zstd.test.ts
+new file mode 100644
+index 0000000000..9954fb1598
+--- /dev/null
++++ b/tests/unit/codex-http-request-zstd.test.ts
+@@ -0,0 +1,197 @@
++import assert from "node:assert/strict";
++import { createServer, type IncomingHttpHeaders } from "node:http";
++import { connect, type Socket } from "node:net";
++import { once } from "node:events";
++import test from "node:test";
++import { zstdDecompressSync } from "node:zlib";
++import { fetch as undiciFetch } from "undici";
++import { dispatchGuarded } from "../../open-sse/executors/dispatchPin.ts";
++import { proxyFetch, runWithProxyContext } from "../../open-sse/utils/proxyFetch.ts";
++
++const responsesUrl = "https://chatgpt.com/backend-api/codex/responses";
++const json = JSON.stringify({
++  model: "gpt-test",
++  input: [{ role: "user", content: "Repeated context: 中文 café. ".repeat(500) }],
++});
++
++test("Codex OAuth compression reaches the HTTP wire through proxyFetch", async (t) => {
++  const received: { headers: IncomingHttpHeaders; body: Buffer; method?: string }[] = [];
++  const server = createServer((req, res) => {
++    const chunks: Buffer[] = [];
++    req.on("data", (chunk: Buffer) => chunks.push(chunk));
++    req.on("end", () => {
++      received.push({ headers: req.headers, body: Buffer.concat(chunks), method: req.method });
++      res.writeHead(200, { "content-type": "application/json" });
++      res.end("{}");
++    });
++  });
++  server.listen(0, "127.0.0.1");
++  await once(server, "listening");
++  const address = server.address();
++  assert.ok(address && typeof address !== "string");
++  const sockets = new Set<Socket>();
++  let tunnels = 0;
++  const proxy = createServer();
++  proxy.on("connection", (socket) => {
++    sockets.add(socket);
++    socket.on("close", () => sockets.delete(socket));
++  });
++  proxy.on("connect", (req, socket, head) => {
++    assert.equal(req.url, `127.0.0.1:${address.port}`);
++    tunnels++;
++    const upstream = connect(address.port, "127.0.0.1", () => {
++      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
++      if (head.length) upstream.write(head);
++      socket.pipe(upstream);
++      upstream.pipe(socket);
++    });
++    socket.on("error", () => upstream.destroy());
++    upstream.on("error", () => socket.destroy());
++    socket.on("close", () => upstream.destroy());
++  });
++  proxy.listen(0, "127.0.0.1");
++  await once(proxy, "listening");
++  const proxyAddress = proxy.address();
++  assert.ok(proxyAddress && typeof proxyAddress !== "string");
++  const envKeys = [
++    "HTTP_PROXY",
++    "HTTPS_PROXY",
++    "ALL_PROXY",
++    "NO_PROXY",
++    "http_proxy",
++    "https_proxy",
++    "all_proxy",
++    "no_proxy",
++    "ENABLE_TLS_FINGERPRINT",
++  ];
++  const oldEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
++  for (const key of envKeys) delete process.env[key];
++  const localUrl = `http://127.0.0.1:${address.port}/capture`;
++  const oldFetch = globalThis.fetch;
++  let transportDispatches = 0;
++  let nativeDispatches = 0;
++  globalThis.fetch = (input, init) =>
++    proxyFetch(input, init, {
++      // Rewrite only the target. The production-selected dispatcher remains in
++      // place, so proxied requests traverse the local CONNECT proxy.
++      undiciFetch: async (_target, options) => {
++        assert.ok(options?.dispatcher, "production path must supply a dispatcher");
++        transportDispatches++;
++        return (await undiciFetch(
++          localUrl,
++          options as Parameters<typeof undiciFetch>[1]
++        )) as unknown as Response;
++      },
++      nativeFetch: async () => {
++        nativeDispatches++;
++        throw new Error("unexpected direct/native transport");
++      },
++    });
++
++  async function send(
++    url: string,
++    provider = "codex",
++    method = "POST",
++    token: string | null = "oauth-token",
++    proxied = true
++  ) {
++    const headers = new Headers({
++      "content-type": "application/json; charset=utf-8",
++      "content-length": String(Buffer.byteLength(json)),
++      "x-test-header": "unchanged",
++    });
++    const beforeHeaders = [...headers.entries()];
++    const init: RequestInit = { method, headers, body: json };
++    const credentials = token ? { accessToken: token } : {};
++    const previous = received.length;
++    const dispatch = () => dispatchGuarded(provider, url, init, credentials);
++    const response = proxied
++      ? await runWithProxyContext(
++          { type: "http", host: "127.0.0.1", port: proxyAddress.port },
++          dispatch
++        )
++      : await dispatch();
++    assert.equal(response.status, 200);
++    await response.text();
++    assert.equal(received.length, previous + 1);
++    assert.equal(init.body, json, "caller body must not be mutated");
++    assert.equal(init.headers, headers);
++    assert.deepEqual([...headers.entries()], beforeHeaders, "caller headers must not be mutated");
++    return received[previous];
++  }
++
++  try {
++    await t.test("direct dispatch sends compressed bytes without a proxy tunnel", async () => {
++      const before = tunnels;
++      const wire = await send(responsesUrl, "codex", "POST", "oauth-token", false);
++      assert.equal(tunnels, before);
++      assert.equal(wire.headers["content-encoding"], "zstd");
++      assert.equal(wire.headers["content-type"], "application/json; charset=utf-8");
++      assert.equal(Number(wire.headers["content-length"]), wire.body.length);
++      assert.deepEqual(zstdDecompressSync(wire.body), Buffer.from(json, "utf8"));
++    });
++    for (const url of [responsesUrl, `${responsesUrl}/compact`]) {
++      await t.test(`compresses ${new URL(url).pathname}`, async () => {
++        const wire = await send(url);
++        assert.equal(wire.method, "POST");
++        assert.equal(wire.headers["content-encoding"], "zstd");
++        assert.equal(wire.headers["content-type"], "application/json; charset=utf-8");
++        assert.equal(wire.headers["x-test-header"], "unchanged");
++        assert.equal(Number(wire.headers["content-length"]), wire.body.length);
++        assert.ok(wire.body.length < Buffer.byteLength(json));
++        assert.deepEqual(zstdDecompressSync(wire.body), Buffer.from(json, "utf8"));
++      });
++    }
++
++    const exclusions: [string, string, string, string, string | null][] = [
++      ["missing OAuth token", responsesUrl, "codex", "POST", null],
++      [
++        "custom host",
++        "https://example.invalid/backend-api/codex/responses",
++        "codex",
++        "POST",
++        "token",
++      ],
++      [
++        "near-miss host",
++        "https://chatgpt.com.example.invalid/backend-api/codex/responses",
++        "codex",
++        "POST",
++        "token",
++      ],
++      [
++        "insecure scheme",
++        "http://chatgpt.com/backend-api/codex/responses",
++        "codex",
++        "POST",
++        "token",
++      ],
++      ["other endpoint", "https://chatgpt.com/backend-api/codex/other", "codex", "POST", "token"],
++      ["endpoint prefix", `${responsesUrl}/other`, "codex", "POST", "token"],
++      ["other method", responsesUrl, "codex", "PUT", "token"],
++      ["other provider", responsesUrl, "openai", "POST", "token"],
++    ];
++    for (const [name, url, provider, method, token] of exclusions) {
++      await t.test(`does not compress ${name}`, async () => {
++        const wire = await send(url, provider, method, token);
++        assert.equal(wire.headers["content-encoding"], undefined);
++        assert.equal(wire.headers["content-type"], "application/json; charset=utf-8");
++        assert.equal(Number(wire.headers["content-length"]), Buffer.byteLength(json));
++        assert.deepEqual(wire.body, Buffer.from(json, "utf8"));
++      });
++    }
++    assert.equal(transportDispatches, received.length);
++    assert.ok(tunnels > 0, "proxied requests must traverse the local CONNECT proxy");
++    assert.equal(nativeDispatches, 0);
++  } finally {
++    globalThis.fetch = oldFetch;
++    for (const [key, value] of oldEnv) {
++      if (value === undefined) delete process.env[key];
++      else process.env[key] = value;
++    }
++    for (const socket of sockets) socket.destroy();
++    proxy.closeAllConnections();
++    server.closeAllConnections();
++    await Promise.all([once(proxy.close(), "close"), once(server.close(), "close")]);
++  }
++});
