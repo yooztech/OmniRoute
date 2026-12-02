@@ -17,12 +17,15 @@ Process downstream Close without waiting on prepare or connect; release late
 grants and close late sockets. Bound segmented input buffering and classify
 transport failures without returning native exceptions to clients.
 
-Keep classified Codex egress failures separate from account health. Retry safe
+Keep classified Codex egress failures separate from account health. Never fall
+back to direct egress when the proxy binding is unknown. Retry safe
 pre-submission failures once after three seconds; report exhausted WS turns
 without closing the client transport.
 
 Keep per-turn Codex metadata on response.create. Honor WS payload limits
 independently of frame overhead, and retain usage for oversized history.
+Pass the client's original create JSON to the internal prepare so numeric
+re-encoding cannot inflate an admitted message.
 ---
  open-sse/executors/dispatchPin.ts                  |    3 +-
  .../handlers/chatCore/nonStreamingProviderLeg.ts   |   31 +-
@@ -31,11 +34,11 @@ independently of frame overhead, and retain usage for oversized history.
  open-sse/handlers/chatCore/streamingResponse.ts    |   56 +-
  open-sse/services/combo/comboPredicates.ts         |    2 +
  open-sse/utils/codexProxyEgress.ts                 |   40 +
- open-sse/utils/proxyFetch.ts                       |   63 +-
+ open-sse/utils/proxyFetch.ts                       |  190 ++-
  open-sse/utils/publicErrorIdentifiers.ts           |    1 +
- scripts/dev/responses-ws-proxy.mjs                 | 1341 +++++++++++++-----
+ scripts/dev/responses-ws-proxy.mjs                 | 1424 +++++++++++-----
  src/app/api/internal/codex-responses-ws/history.ts |   11 +-
- src/app/api/internal/codex-responses-ws/route.ts   |  216 +--
+ src/app/api/internal/codex-responses-ws/route.ts   |  305 ++--
  src/shared/middleware/bodySizeGuard.ts             |    3 +
  src/sse/handlers/chat.ts                           |    4 +
  src/sse/handlers/chat/responsePolicies.ts          |   11 +-
@@ -44,23 +47,24 @@ independently of frame overhead, and retain usage for oversized history.
  src/sse/services/auth.ts                           |   19 +-
  src/sse/services/codexWsLease.ts                   |   17 +-
  src/sse/services/credentialSelectionOptions.ts     |    2 +
- tests/unit/14531-codex-ws-registry-proxy.test.ts   |   28 +-
+ tests/unit/14531-codex-ws-registry-proxy.test.ts   |   91 +-
  tests/unit/body-size-guard.test.ts                 |   54 +
  tests/unit/codex-account-catalog-routing.test.ts   |    7 +-
- tests/unit/codex-http-proxy-egress.test.ts         |  233 +++
+ tests/unit/codex-http-proxy-egress.test.ts         |  390 +++++
  tests/unit/codex-responses-ws-custom-tools.test.ts |   29 +-
+ tests/unit/codex-responses-ws-fingerprint.test.ts  |  134 +-
  tests/unit/codex-ws-lease-contract.test.ts         |  218 ++-
  .../unit/codex-ws-policy-enforcement-6564.test.ts  |  139 +-
- .../responses-ws-proxy-compression-parity.test.ts  |    1 +
- .../responses-ws-proxy-error-sanitization.test.mjs |    1 +
- ...sponses-ws-proxy-lifecycle-diagnostics.test.mjs | 1484 ++++++++++++++++++++
- .../responses-ws-proxy-multi-turn-history.test.ts  |    7 +
- tests/unit/responses-ws-proxy-turn-timing.test.mjs |    1 +
- tests/unit/responses-ws-proxy.test.mjs             |   50 +-
- 33 files changed, 3566 insertions(+), 552 deletions(-)
+ .../responses-ws-proxy-compression-parity.test.ts  |   20 +-
+ .../responses-ws-proxy-error-sanitization.test.mjs |   20 +-
+ ...sponses-ws-proxy-lifecycle-diagnostics.test.mjs | 1762 ++++++++++++++++++++
+ .../responses-ws-proxy-multi-turn-history.test.ts  |   28 +-
+ tests/unit/responses-ws-proxy-turn-timing.test.mjs |   20 +-
+ tests/unit/responses-ws-proxy.test.mjs             |   75 +-
+ 34 files changed, 4485 insertions(+), 667 deletions(-)
 
 diff --git a/open-sse/executors/dispatchPin.ts b/open-sse/executors/dispatchPin.ts
-index f719600..b49778b 100644
+index f71960071a..b49778b663 100644
 --- a/open-sse/executors/dispatchPin.ts
 +++ b/open-sse/executors/dispatchPin.ts
 @@ -6,6 +6,7 @@ import {
@@ -81,7 +85,7 @@ index f719600..b49778b 100644
    return fetch(url, { ...init, dispatcher: getGuardedDispatcher(guard) } as RequestInit);
  }
 diff --git a/open-sse/handlers/chatCore/nonStreamingProviderLeg.ts b/open-sse/handlers/chatCore/nonStreamingProviderLeg.ts
-index d260a02..8acd399 100644
+index d260a026ba..8acd3995b7 100644
 --- a/open-sse/handlers/chatCore/nonStreamingProviderLeg.ts
 +++ b/open-sse/handlers/chatCore/nonStreamingProviderLeg.ts
 @@ -28,6 +28,8 @@ import { restoreNonStreamingToolNames } from "./passthroughToolNames.ts";
@@ -144,7 +148,7 @@ index d260a02..8acd399 100644
        kind: "error",
        upstreamHttpSelection,
 diff --git a/open-sse/handlers/chatCore/nonStreamingResponse.ts b/open-sse/handlers/chatCore/nonStreamingResponse.ts
-index b6b2a72..b0bc19f 100644
+index b6b2a7261a..b0bc19f62a 100644
 --- a/open-sse/handlers/chatCore/nonStreamingResponse.ts
 +++ b/open-sse/handlers/chatCore/nonStreamingResponse.ts
 @@ -45,6 +45,7 @@ export {
@@ -165,7 +169,7 @@ index b6b2a72..b0bc19f 100644
            statusCode: err.status,
            message: errMessage,
 diff --git a/open-sse/handlers/chatCore/streamErrorResult.ts b/open-sse/handlers/chatCore/streamErrorResult.ts
-index 7bc0dba..4dbd74d 100644
+index 7bc0dbaaaf..4dbd74defd 100644
 --- a/open-sse/handlers/chatCore/streamErrorResult.ts
 +++ b/open-sse/handlers/chatCore/streamErrorResult.ts
 @@ -8,7 +8,13 @@
@@ -202,7 +206,7 @@ index 7bc0dba..4dbd74d 100644
    statusCode: number,
    message: string,
 diff --git a/open-sse/handlers/chatCore/streamingResponse.ts b/open-sse/handlers/chatCore/streamingResponse.ts
-index 2f294c0..b5c3c01 100644
+index 2f294c0640..b5c3c01b08 100644
 --- a/open-sse/handlers/chatCore/streamingResponse.ts
 +++ b/open-sse/handlers/chatCore/streamingResponse.ts
 @@ -3,6 +3,11 @@ import type {
@@ -309,7 +313,7 @@ index 2f294c0..b5c3c01 100644
      return {
        response: result,
 diff --git a/open-sse/services/combo/comboPredicates.ts b/open-sse/services/combo/comboPredicates.ts
-index b602305..71a6e71 100644
+index b602305b4d..71a6e71c3d 100644
 --- a/open-sse/services/combo/comboPredicates.ts
 +++ b/open-sse/services/combo/comboPredicates.ts
 @@ -36,6 +36,7 @@ import { isResourceNotFoundResponse } from "../errorClassifier.ts";
@@ -330,7 +334,7 @@ index b602305..71a6e71 100644
      // #14313: body-only free-tier refusals (relayed sentence, no error.type kept).
 diff --git a/open-sse/utils/codexProxyEgress.ts b/open-sse/utils/codexProxyEgress.ts
 new file mode 100644
-index 0000000..6d2e471
+index 0000000000..6d2e471e4d
 --- /dev/null
 +++ b/open-sse/utils/codexProxyEgress.ts
 @@ -0,0 +1,40 @@
@@ -375,7 +379,7 @@ index 0000000..6d2e471
 +  return target;
 +}
 diff --git a/open-sse/utils/proxyFetch.ts b/open-sse/utils/proxyFetch.ts
-index 1582c04..58d3201 100644
+index 1582c04521..bf387ff2f8 100644
 --- a/open-sse/utils/proxyFetch.ts
 +++ b/open-sse/utils/proxyFetch.ts
 @@ -1,6 +1,7 @@
@@ -419,7 +423,63 @@ index 1582c04..58d3201 100644
  /** Per-request TLS identity and success telemetry. */
  type TlsFingerprintStore = {
    used: boolean;
-@@ -512,6 +532,8 @@ type PatchState = {
+@@ -443,16 +463,53 @@ const PRE_SEND_ERROR_CODES = new Set([
+   "UND_ERR_CONNECT_TIMEOUT",
+ ]);
+ 
+-function isPreSendConnectionError(error: unknown): boolean {
++function isPreSendConnectionError(error: unknown, codexProxy = false): boolean {
+   let current = error;
+   for (let depth = 0; depth < 4 && current && typeof current === "object"; depth++) {
+     const { code, cause } = current as { code?: unknown; cause?: unknown };
+-    if (typeof code === "string" && PRE_SEND_ERROR_CODES.has(code)) return true;
++    if (typeof code === "string") {
++      if (PRE_SEND_ERROR_CODES.has(code)) return true;
++      // Undici ProxyAgent wraps a socket failure during CONNECT with this code.
++      // A bare socket failure may be post-send; do not look past a transport code
++      // for a different cause that would make the request look safe to resend.
++      if (codexProxy) return code === "UND_ERR_PRX_CONN";
++    }
+     current = cause;
+   }
+   return false;
+ }
+ 
++async function retryCodexProxyTransportFailure(
++  scope: CodexHttpProxyScope,
++  error: unknown,
++  replayableBody: boolean,
++  signal: AbortSignal | null | undefined,
++  proxyUrl: string,
++  targetUrl: string
++): Promise<boolean> {
++  const preSend = isPreSendConnectionError(error, true);
++  const canRetry = scope.canRetry && preSend && replayableBody;
++  scope.canRetry = false;
++  if (canRetry) {
++    try {
++      await timers.setTimeout(CODEX_PROXY_EGRESS_RETRY_DELAY_MS, undefined, {
++        signal: signal ?? undefined,
++      });
++    } catch (waitError) {
++      signal?.throwIfAborted();
++      throw waitError;
++    }
++    signal?.throwIfAborted();
++    return true;
++  }
++  const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
++  if (preSend || code === "PROXY_UNREACHABLE" || isProxyUnreachableError(error)) {
++    recordFinalTransportOutcome(proxyUrl, targetUrl);
++    throw createCodexProxyEgressError();
++  }
++  return false;
++}
++
+ function isStrictPostReplayEnabled(): boolean {
+   try {
+     return isRegisteredFeatureFlagEnabled("PROXY_STRICT_POST_REPLAY_ENABLED");
+@@ -512,6 +569,8 @@ type PatchState = {
    originalFetch: typeof globalThis.fetch;
    proxyContext: AsyncLocalStorage<unknown>;
    tlsFingerprintContext?: AsyncLocalStorage<TlsFingerprintStore>;
@@ -428,7 +488,7 @@ index 1582c04..58d3201 100644
    isPatched: boolean;
  };
  
-@@ -541,6 +563,10 @@ const originalFetch = patchState.originalFetch;
+@@ -541,6 +600,10 @@ const originalFetch = patchState.originalFetch;
  const originalFetchWithDispatcher = originalFetch as FetchWithDispatcher;
  const proxyContext = patchState.proxyContext;
  const tlsFingerprintContext = patchState.tlsFingerprintContext;
@@ -439,7 +499,7 @@ index 1582c04..58d3201 100644
  
  /**
   * A loopback target is this process. Private-network peers are not loopback:
-@@ -606,7 +632,7 @@ function getTargetUrl(input) {
+@@ -606,7 +669,7 @@ function getTargetUrl(input) {
  export async function runWithProxyContext(
    proxyConfig,
    fn,
@@ -448,7 +508,7 @@ index 1582c04..58d3201 100644
  ) {
    if (typeof fn !== "function") {
      throw new TypeError("runWithProxyContext requires a callback function");
-@@ -643,6 +669,8 @@ export async function runWithProxyContext(
+@@ -643,6 +706,8 @@ export async function runWithProxyContext(
    // only if the probe resolves UNREACHABLE while the request is still in flight
    // do we fail fast with PROXY_UNREACHABLE (503).
    const isVercelRelay = isRelayType((effectiveProxyConfig as { type?: string })?.type);
@@ -457,7 +517,7 @@ index 1582c04..58d3201 100644
    let unreachableProbe: Promise<boolean> | null = null;
    // Nested same-context call (the active proxyContext already IS this config):
    // skip the reachability probe and family pre-check — the outer scope already
-@@ -660,7 +688,9 @@ export async function runWithProxyContext(
+@@ -660,7 +725,9 @@ export async function runWithProxyContext(
          );
          return runDirect();
        }
@@ -468,7 +528,7 @@ index 1582c04..58d3201 100644
        // Fire the probe WITHOUT awaiting; dispatch optimistically below.
        unreachableProbe = isProxyReachable(resolvedProxyUrl);
      }
-@@ -714,6 +744,8 @@ export async function runWithProxyContext(
+@@ -714,6 +781,8 @@ export async function runWithProxyContext(
        if (sink) sink.proxy = effectiveProxyConfig;
      }
  
@@ -477,7 +537,7 @@ index 1582c04..58d3201 100644
      const requestPromise = Promise.resolve().then(() => fn());
      if (!unreachableProbe) return requestPromise;
  
-@@ -791,6 +823,8 @@ async function patchedFetchUnrecorded(
+@@ -791,6 +860,8 @@ async function patchedFetchUnrecorded(
    options: FetchWithDispatcherOptions = {},
    deps: ProxyFetchDeps = {}
  ) {
@@ -486,52 +546,147 @@ index 1582c04..58d3201 100644
    // Drop invisible characters (ZWSP, BOM, stray controls) a pasted key can carry;
    // undici would otherwise reject every request. Clean headers keep the same object.
    const cleanHeaders = options?.headers ? sanitizeHeaderValues(options.headers) : undefined;
-@@ -1158,6 +1192,7 @@ async function patchedFetchUnrecorded(
+@@ -1158,6 +1229,9 @@ async function patchedFetchUnrecorded(
      }
      throw lastRelayError;
    }
 +  const codexProxyScope = source === "context" ? codexHttpScope : undefined;
++  const signal = getEffectiveSignal(input, options);
++  const hasNonReplayableProxyBody = requestHasNonReplayableBody(input, options);
  
    // The proxied TLS overlay is deliberately narrow: approved provider, exact
    // http(s) proxy, no relay/family pinning, and only options wreq can preserve.
-@@ -1185,6 +1220,7 @@ async function patchedFetchUnrecorded(
-       return await guardTlsFirstByte(response);
-     } catch (error) {
-       if (isCallerAbort(error, getEffectiveSignal(input, options))) throw error;
-+      if (codexProxyScope && isProxyUnreachableError(error)) throw createCodexProxyEgressError();
-       const sessionHadCookies =
-         !!error &&
-         typeof error === "object" &&
-@@ -1227,6 +1263,28 @@ async function patchedFetchUnrecorded(
-       if (isCallerAbort(error, getEffectiveSignal(input, options))) throw error;
-       const msg = error instanceof Error ? error.message : String(error);
-       const errCode = (error as { code?: unknown })?.code;
-+      if (codexProxyScope) {
-+        const preSend = isPreSendConnectionError(error);
-+        if (preSend || errCode === "PROXY_UNREACHABLE" || isProxyUnreachableError(error)) {
-+          if (attempt === 0 && codexProxyScope.canRetry && preSend && !hasNonReplayableProxyBody) {
-+            codexProxyScope.canRetry = false;
-+            const signal = getEffectiveSignal(input, options);
-+            try {
-+              await timers.setTimeout(CODEX_PROXY_EGRESS_RETRY_DELAY_MS, undefined, {
-+                signal: signal ?? undefined,
-+              });
-+            } catch (waitError) {
-+              signal?.throwIfAborted();
-+              throw waitError;
-+            }
-+            signal?.throwIfAborted();
-+            continue;
-+          }
+@@ -1171,36 +1245,64 @@ async function patchedFetchUnrecorded(
+     isTlsRequestEligible(input, options) &&
+     isWreqProxySupported(proxyUrl)
+   ) {
+-    try {
+-      const response = await activeTlsClient.fetch(targetUrl, {
+-        method: options.method,
+-        headers: options.headers,
+-        body: options.body as TlsFetchOptions["body"],
+-        redirect: options.redirect,
+-        signal: getEffectiveSignal(input, options),
+-        proxy: proxyUrl,
+-        sessionScope: tlsStore?.sessionScope,
+-      });
+-      if (tlsStore) tlsStore.used = true;
+-      return await guardTlsFirstByte(response);
+-    } catch (error) {
+-      if (isCallerAbort(error, getEffectiveSignal(input, options))) throw error;
+-      const sessionHadCookies =
+-        !!error &&
+-        typeof error === "object" &&
+-        "sessionHadCookies" in error &&
+-        error.sessionHadCookies === true;
+-      if (!isAmbiguousFailureReplaySafe(input, options) || sessionHadCookies) {
+-        throw sanitizeTransportError(
+-          error,
+-          sessionHadCookies
+-            ? "TLS fingerprint request failed; stateful session cannot be replayed"
+-            : "TLS fingerprint request failed; request is not safe to replay",
+-          "TLS_FINGERPRINT_FAILED"
+-        );
++    const tlsTransport = activeTlsClient;
++    const tlsOptions: TlsFetchOptions = {
++      method: options.method,
++      headers: options.headers,
++      body: options.body as TlsFetchOptions["body"],
++      redirect: options.redirect,
++      signal,
++      proxy: proxyUrl,
++      sessionScope: tlsStore.sessionScope,
++    };
++    for (;;) {
++      let receivedHeaders = false;
++      try {
++        const response = await tlsTransport.fetch(targetUrl, tlsOptions);
++        receivedHeaders = true;
++        tlsStore.used = true;
++        if (codexProxyScope) {
 +          codexProxyScope.canRetry = false;
-+          recordFinalTransportOutcome(proxyUrl, targetUrl);
-+          throw createCodexProxyEgressError();
++          recordProxiedSuccess(proxyUrl, targetUrl);
 +        }
++        return await guardTlsFirstByte(response);
++      } catch (error) {
++        if (isCallerAbort(error, signal)) {
++          if (codexProxyScope) codexProxyScope.canRetry = false;
++          throw error;
++        }
++        if (
++          codexProxyScope &&
++          !receivedHeaders &&
++          (await retryCodexProxyTransportFailure(
++            codexProxyScope,
++            error,
++            !hasNonReplayableProxyBody,
++            signal,
++            proxyUrl,
++            targetUrl
++          ))
++        ) {
++          continue;
++        }
++        const sessionHadCookies =
++          !!error &&
++          typeof error === "object" &&
++          "sessionHadCookies" in error &&
++          error.sessionHadCookies === true;
++        if (codexProxyScope || !isAmbiguousFailureReplaySafe(input, options) || sessionHadCookies) {
++          throw sanitizeTransportError(
++            error,
++            sessionHadCookies
++              ? "TLS fingerprint request failed; stateful session cannot be replayed"
++              : "TLS fingerprint request failed; request is not safe to replay",
++            "TLS_FINGERPRINT_FAILED"
++          );
++        }
++        console.warn("[ProxyFetch] TLS fingerprint transport failed; using proxy dispatcher");
++        tlsStore.used = false;
++        break;
+       }
+-      console.warn("[ProxyFetch] TLS fingerprint transport failed; using proxy dispatcher");
+-      if (tlsStore) tlsStore.used = false;
+     }
+   }
+ 
+@@ -1211,7 +1313,6 @@ async function patchedFetchUnrecorded(
+   // of killing all idle sockets after 1ms or surfacing a bare 502.
+   const _undiciProxy =
+     deps.undiciFetch ?? (undiciFetch as unknown as (...args: unknown[]) => Promise<Response>);
+-  const hasNonReplayableProxyBody = requestHasNonReplayableBody(input, options);
+   const maxProxyAttempts = hasNonReplayableProxyBody ? 1 : 2;
+   let lastProxyError: unknown = null;
+   for (let attempt = 0; attempt < maxProxyAttempts; attempt++) {
+@@ -1224,9 +1325,25 @@ async function patchedFetchUnrecorded(
+       recordProxiedSuccess(proxyUrl, targetUrl); // completed response, any status
+       return response;
+     } catch (error) {
+-      if (isCallerAbort(error, getEffectiveSignal(input, options))) throw error;
++      if (isCallerAbort(error, signal)) {
++        if (codexProxyScope) codexProxyScope.canRetry = false;
++        throw error;
 +      }
++      if (
++        codexProxyScope &&
++        (await retryCodexProxyTransportFailure(
++          codexProxyScope,
++          error,
++          !hasNonReplayableProxyBody,
++          signal,
++          proxyUrl,
++          targetUrl
++        ))
++      ) {
++        continue;
++      }
+       const msg = error instanceof Error ? error.message : String(error);
+-      const errCode = (error as { code?: unknown })?.code;
++      const errCode = error && typeof error === "object" && "code" in error ? error.code : undefined;
        const isTransportFailure =
          msg.includes("fetch failed") ||
          errCode === "ECONNREFUSED" ||
-@@ -1235,6 +1293,7 @@ async function patchedFetchUnrecorded(
+@@ -1235,6 +1352,7 @@ async function patchedFetchUnrecorded(
          msg.includes("UND_ERR");
        if (
          attempt === 0 &&
@@ -540,7 +695,7 @@ index 1582c04..58d3201 100644
          isTransportFailure &&
          canResendAfterTransportError(input, options, error)
 diff --git a/open-sse/utils/publicErrorIdentifiers.ts b/open-sse/utils/publicErrorIdentifiers.ts
-index 5f43b05..5fdd17a 100644
+index 5f43b054b0..5fdd17a411 100644
 --- a/open-sse/utils/publicErrorIdentifiers.ts
 +++ b/open-sse/utils/publicErrorIdentifiers.ts
 @@ -208,6 +208,7 @@ const SAFE_PUBLIC_ERROR_IDENTIFIERS = new Set([
@@ -552,16 +707,18 @@ index 5f43b05..5fdd17a 100644
    "proxy_request_failed",
    "proxy_unavailable",
 diff --git a/scripts/dev/responses-ws-proxy.mjs b/scripts/dev/responses-ws-proxy.mjs
-index 75af825..808f852 100644
+index 75af825999..740eb65652 100644
 --- a/scripts/dev/responses-ws-proxy.mjs
 +++ b/scripts/dev/responses-ws-proxy.mjs
-@@ -57,13 +57,15 @@ export const RESPONSES_WS_PUBLIC_PATHS = new Set([
+@@ -57,13 +57,17 @@ export const RESPONSES_WS_PUBLIC_PATHS = new Set([
  ]);
  
  const INTERNAL_ROUTE = "/api/internal/codex-responses-ws";
 +const PROXY_EGRESS_CODE = "proxy_egress_unreachable";
 +const PROXY_EGRESS_MESSAGE = "Could not establish configured proxy egress.";
 +const PROXY_EGRESS_RETRY_DELAY_MS = 3000;
++const LEASE_RELEASE_TIMEOUT_MS = 1000;
++const LEASE_RELEASE_RETRY_DELAY_MS = 1000;
  const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
  const WS_QUERY_TOKEN_KEYS = ["api_key", "token", "access_token"];
  const textDecoder = new TextDecoder();
@@ -573,7 +730,7 @@ index 75af825..808f852 100644
  const SESSION_TERMINAL_TURN_KEY = "__session_terminal__";
  
  class WebSocketInputTooLargeError extends Error {
-@@ -77,7 +79,7 @@ class WebSocketInputTooLargeError extends Error {
+@@ -77,7 +81,7 @@ class WebSocketInputTooLargeError extends Error {
  
  function normalizePositiveInteger(value, fallback) {
    const parsed = Number(value);
@@ -582,7 +739,7 @@ index 75af825..808f852 100644
  }
  
  function isText(value) {
-@@ -123,7 +125,7 @@ function toStringOrNull(value) {
+@@ -123,7 +127,7 @@ function toStringOrNull(value) {
    return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
  }
  
@@ -591,7 +748,7 @@ index 75af825..808f852 100644
    return {
      type: "response.failed",
      response: {
-@@ -132,6 +134,7 @@ function buildFailurePayload(code, message) {
+@@ -132,6 +136,7 @@ function buildFailurePayload(code, message) {
        error: {
          code,
          message,
@@ -599,11 +756,33 @@ index 75af825..808f852 100644
        },
      },
    };
-@@ -187,25 +190,184 @@ function responsesEventCarriesOutput(data) {
+@@ -164,19 +169,7 @@ const RESPONSES_TOOL_ITEM_TYPES = new Set([
+  * True when an upstream Responses event carries output the user sees: a non-empty text,
+  * reasoning or tool-argument delta, or a tool call item (first-output timing).
+  */
+-function responsesEventCarriesOutput(data) {
+-  if (
+-    typeof data !== "string" ||
+-    (!data.includes(".delta") && !data.includes("output_item.added"))
+-  ) {
+-    return false;
+-  }
+-  let event;
+-  try {
+-    event = JSON.parse(data);
+-  } catch {
+-    return false;
+-  }
++function responsesEventCarriesOutput(event) {
+   const type = typeof event?.type === "string" ? event.type : "";
+   if (type.startsWith("response.") && type.endsWith(".delta")) {
+     return typeof event.delta === "string" ? event.delta.length > 0 : Boolean(event.delta);
+@@ -187,25 +180,183 @@ function responsesEventCarriesOutput(data) {
    return false;
  }
  
 -function getTerminalResponseEvent(rawData) {
+-  const message = parseJsonRecord(rawData);
 +// OMP's request rejection predicate considers explicit HTTP statuses and error text.
 +const REQUEST_ERROR_STATUS_PATTERNS = [
 +  /\berror\s*[:=]\s*(\d{3})\b/i,
@@ -741,8 +920,7 @@ index 75af825..808f852 100644
 +  };
 +}
 +
-+function getTerminalResponseEvent(rawData, firstReply) {
-   const message = parseJsonRecord(rawData);
++function getTerminalResponseEvent(message, firstReply) {
    if (!message) return null;
  
    const type = toStringOrNull(message.type) || "";
@@ -790,7 +968,7 @@ index 75af825..808f852 100644
        ? response.error
        : isRecord(message.error)
          ? message.error
-@@ -216,10 +378,9 @@ function getTerminalResponseEvent(rawData) {
+@@ -216,10 +367,9 @@ function getTerminalResponseEvent(rawData) {
        errorCode: toStringOrNull(error?.code) || "upstream_response_failed",
        errorMessage:
          toStringOrNull(error?.message) ||
@@ -802,7 +980,7 @@ index 75af825..808f852 100644
      };
    }
  
-@@ -252,55 +413,59 @@ export function encodeWsFrame(opcode, payload = Buffer.alloc(0)) {
+@@ -252,55 +402,59 @@ export function encodeWsFrame(opcode, payload = Buffer.alloc(0)) {
    return Buffer.concat([header, payloadBuffer]);
  }
  
@@ -905,7 +1083,24 @@ index 75af825..808f852 100644
    }
  
    return {
-@@ -475,7 +640,144 @@ async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload, f
+@@ -458,7 +612,7 @@ function withPreparedResponseCreate(message, preparedBody) {
+   return next;
+ }
+ 
+-async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload, forwarding) {
++async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload, forwarding, signal) {
+   const response = await fetchImpl(new URL(INTERNAL_ROUTE, baseUrl), {
+     method: "POST",
+     headers: {
+@@ -467,6 +621,7 @@ async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload, f
+       ...forwarding,
+     },
+     body: JSON.stringify({ action, ...payload }),
++    signal,
+   });
+   const text = await response.text();
+   let json = null;
+@@ -475,7 +630,159 @@ async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload, f
    } catch {
      json = null;
    }
@@ -917,6 +1112,38 @@ index 75af825..808f852 100644
 +    json,
 +    headers: response.headers,
 +  };
++}
++
++function releaseBridgeLease(fetchImpl, baseUrl, bridgeSecret, leaseId, forwarding) {
++  // Release is idempotent. Retry without retaining the downstream session or
++  // tying its recovery to an unbounded series of cleanup attempts.
++  async function attempt() {
++    const controller = new AbortController();
++    let timer;
++    const timeout = new Promise((resolve) => {
++      timer = setTimeout(() => {
++        resolve(false);
++        controller.abort();
++      }, LEASE_RELEASE_TIMEOUT_MS);
++      timer.unref?.();
++    });
++    try {
++      const released = await Promise.race([
++        callInternal(
++          fetchImpl, baseUrl, bridgeSecret, "release", { leaseId }, forwarding, controller.signal
++        ).then((response) => response.ok),
++        timeout,
++      ]);
++      if (released) return true;
++    } catch {
++      // Transport error; retry the same lease below.
++    } finally {
++      clearTimeout(timer);
++    }
++    setTimeout(attempt, LEASE_RELEASE_RETRY_DELAY_MS).unref?.();
++    return false;
++  }
++  return attempt();
 +}
 +
 +function isUpgradeConnectEof(message) {
@@ -1004,41 +1231,22 @@ index 75af825..808f852 100644
 +  // Compare every other header by case-insensitive name and exact value, in
 +  // stable order for repeated names. Pass the original headers to wreq-js.
 +  const headerEntries = [];
-+  let turnMetadata;
 +  for (const [name, value] of Object.entries(options.headers)) {
 +    const lower = name.toLowerCase();
-+    if (lower === CODEX_TURN_METADATA_HEADER) turnMetadata = value;
-+    else headerEntries.push([lower, value]);
++    if (lower !== CODEX_TURN_METADATA_HEADER) headerEntries.push([lower, value]);
 +  }
 +  headerEntries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 +  const key = JSON.stringify([upstreamUrl, options.proxy, options.browser, options.os, headerEntries]);
-+  return { upstreamUrl, options, key, turnMetadata };
-+}
-+
-+function applyUpstreamTurnMetadata(body, turnMetadata) {
-+  if (!isText(turnMetadata) || !body) return;
-+  const metadata = body.client_metadata;
-+  // A native frame may carry a richer blob than the header. Only use the
-+  // freshly prepared header when there is no canonical blob on the frame.
-+  if (metadata === undefined) {
-+    body.client_metadata = { [CODEX_TURN_METADATA_HEADER]: turnMetadata };
-+  } else if (
-+    metadata &&
-+    typeof metadata === "object" &&
-+    !Array.isArray(metadata) &&
-+    !Object.hasOwn(metadata, CODEX_TURN_METADATA_HEADER)
-+  ) {
-+    metadata[CODEX_TURN_METADATA_HEADER] = turnMetadata;
-+  }
++  return { upstreamUrl, options, key };
 +}
 +
 +function isUpstreamOpen(upstream) {
 +  return typeof upstream.readyState !== "number" || upstream.readyState === 1;
 +}
 +
-+function closeUpstream(upstream, flushUntil = 0) {
++function closeUpstream(upstream, flushUntil = 0, afterClose) {
 +  if (flushUntil && upstream?.bufferedAmount > 0 && performance.now() < flushUntil) {
-+    setTimeout(() => closeUpstream(upstream, flushUntil), 5).unref?.();
++    setTimeout(() => closeUpstream(upstream, flushUntil, afterClose), 5).unref?.();
 +    return;
 +  }
 +  try {
@@ -1047,11 +1255,13 @@ index 75af825..808f852 100644
 +    upstream?.close?.(1000, "downstream_closed");
 +  } catch {
 +    // The transport may already have finished closing.
++  } finally {
++    afterClose?.();
 +  }
  }
  
  class ResponsesWsSession {
-@@ -505,35 +807,36 @@ class ResponsesWsSession {
+@@ -505,35 +812,36 @@ class ResponsesWsSession {
      this.pingIntervalMs = pingIntervalMs;
      this.idleTimeoutMs = idleTimeoutMs;
      this.maxBufferBytes = normalizePositiveInteger(maxBufferBytes, DEFAULT_MAX_WS_BUFFER_BYTES);
@@ -1101,7 +1311,7 @@ index 75af825..808f852 100644
      this.loggedTurnIds = new Set();
      this.lastSeenAt = Date.now();
  
-@@ -555,27 +858,32 @@ class ResponsesWsSession {
+@@ -555,27 +863,32 @@ class ResponsesWsSession {
    }
  
    enqueueData(chunk) {
@@ -1151,7 +1361,7 @@ index 75af825..808f852 100644
      this.fragmentBytes = 0;
    }
  
-@@ -588,73 +896,204 @@ class ResponsesWsSession {
+@@ -588,73 +901,210 @@ class ResponsesWsSession {
      this.sendFrame(0x1, Buffer.from(jsonStringifySafe(payload), "utf8"));
    }
  
@@ -1296,10 +1506,9 @@ index 75af825..808f852 100644
 +    if (offset < buffer.length) {
 +      const bytes = Buffer.from(buffer.subarray(offset));
 +      this.buffer = { bytes, length: bytes.length };
-     }
-   }
- 
--  async handleFrame(frame) {
++    }
++  }
++
 +  dispatchFrame(buffer, header) {
 +    const pending = this.handleFrame(decodeClientFrame(buffer, header));
 +    if (!pending) return;
@@ -1317,16 +1526,23 @@ index 75af825..808f852 100644
 +      const batch = this.queueHead;
 +      const header = this.readInputFrameHeader(batch.bytes, batch.offset);
 +      if (!header) return;
++      this.queuedFrameBytes -= header.end - batch.offset;
 +      batch.offset = header.end;
 +      if (batch.offset === batch.bytes.length) {
 +        this.queueHead = batch.next;
 +        if (!this.queueHead) this.queueTail = null;
-+        this.queuedFrameBytes -= batch.bytes.length;
 +      }
 +      this.dispatchFrame(batch.bytes, header);
-+    }
-+  }
-+
++      // Only the head batch can be partly consumed. At an async pause, detach
++      // a small tail from its large backing buffer; halving bounds total copies.
++      if (this.processing && this.queueHead === batch && batch.offset >= batch.bytes.length / 2) {
++        batch.bytes = Buffer.from(batch.bytes.subarray(batch.offset));
++        batch.offset = 0;
++      }
+     }
+   }
+ 
+-  async handleFrame(frame) {
 +  handleFrame(frame) {
      switch (frame.opcode) {
        case 0x0:
@@ -1391,7 +1607,7 @@ index 75af825..808f852 100644
        case 0x9:
          this.sendFrame(0xa, frame.payload);
          return;
-@@ -666,10 +1105,7 @@ class ResponsesWsSession {
+@@ -666,10 +1116,7 @@ class ResponsesWsSession {
      }
    }
  
@@ -1403,12 +1619,12 @@ index 75af825..808f852 100644
      if (opcode !== 0x1) {
        this.sendFailure("unsupported_payload", "Only UTF-8 text messages are supported");
        return;
-@@ -684,17 +1120,15 @@ class ResponsesWsSession {
+@@ -684,17 +1131,15 @@ class ResponsesWsSession {
        return;
      }
  
 -    await this.forwardClientMessage(message);
-+    return this.forwardClientMessage(message);
++    return this.forwardClientMessage(message, raw);
    }
  
 -  // #8052: shared by ensureUpstream() (first turn — also owns socket creation) and
@@ -1419,19 +1635,24 @@ index 75af825..808f852 100644
 -  async runPrepare(message, responseBody) {
 +  // Every response.create runs auth, policy, memory and routing, even when the
 +  // existing upstream can be reused.
-+  async runPrepare(responseBody) {
++  async runPrepare(responseBody, rawCreate) {
      // A prepare/connect failure for this turn must not reuse the previous intent.
      this.upstreamRequestIntent = null;
 +    const existingLeaseId = this.leaseId;
      const prepared = await callInternal(
        this.fetchImpl,
        this.baseUrl,
-@@ -703,29 +1137,43 @@ class ResponsesWsSession {
+@@ -703,29 +1148,48 @@ class ResponsesWsSession {
        {
          requestUrl: this.requestUrl,
          headers: getAuthHeaders(this.requestUrl, this.requestHeaders, this.forwarding),
 -        message,
-         response: responseBody,
+-        response: responseBody,
++        // The client's original text is bounded by the WS payload limit; a parsed
++        // body re-serialized can expand (e.g. 1e20) past the internal route limit.
++        ...(typeof rawCreate === "string"
++          ? { responseCreateRaw: rawCreate }
++          : { response: responseBody }),
 +        ...(existingLeaseId && { existingLeaseId }),
        },
        this.forwarding
@@ -1462,10 +1683,11 @@ index 75af825..808f852 100644
 +    const leaseId = toStringOrNull(prepared.json?.leaseId);
 +    const connectionId = toStringOrNull(prepared.json?.connectionId);
 +    const bindingChanged =
++      !this.closed &&
 +      existingLeaseId &&
 +      (existingLeaseId !== leaseId || this.preparedContext.connectionId !== connectionId);
 +    if (this.closed || !leaseId || !connectionId || bindingChanged) {
-+      // Close already released the bound lease. Only a different/late grant is ours to release.
++      // Close owns release of the bound lease. Only a different/late grant is ours to release.
 +      if (leaseId && leaseId !== existingLeaseId) this.releaseLeaseId(leaseId);
 +      if (this.closed) return prepared;
 +      throw new Error("Codex WS prepare did not preserve the account lease");
@@ -1478,7 +1700,7 @@ index 75af825..808f852 100644
        account: toStringOrNull(prepared.json?.account),
        provider: toStringOrNull(prepared.json?.provider) || "codex",
        model: toStringOrNull(prepared.json?.model) || toStringOrNull(responseBody.model),
-@@ -740,104 +1188,125 @@ class ResponsesWsSession {
+@@ -740,104 +1204,130 @@ class ResponsesWsSession {
          toStringOrNull(responseBody.service_tier) || toStringOrNull(responseBody.serviceTier),
      };
  
@@ -1511,7 +1733,7 @@ index 75af825..808f852 100644
 -        throw new Error("First Responses WebSocket message must be response.create");
 +  async connectUpstream({ upstreamUrl, options, key }) {
 +    this.forwardStage = "connect";
-+    for (let attempt = 0; !this.closed; attempt++) {
++    while (!this.closed) {
 +      let upstream;
 +      let detail;
 +      try {
@@ -1523,8 +1745,7 @@ index 75af825..808f852 100644
 +          continue;
 +        }
 +        if (
-+          this.proxyEgressRetried ||
-+          attempt !== 0 ||
++          this.preSendRetried ||
 +          !isUpgradeConnectEof(error instanceof Error ? error.message : String(error))
 +        ) {
 +          throw error;
@@ -1562,10 +1783,11 @@ index 75af825..808f852 100644
 +        closeUpstream(upstream);
 +        detail = "closed_before_send";
 +      }
-+      if (!detail || attempt !== 0 || this.proxyEgressRetried) {
++      if (!detail || this.preSendRetried) {
 +        throw new Error("Codex WebSocket closed before request submission");
 +      }
 +      // No response.create has been submitted. Keep the same prepared route.
++      this.preSendRetried = true;
 +      warnWsFailure("connect_retry", this.sessionId, "upstream_websocket_connect_retry", { detail });
 +    }
 +    return null;
@@ -1575,15 +1797,21 @@ index 75af825..808f852 100644
 -        if (this.closed) return;
 -        const data =
 -          typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
+-        if (this.turnFirstOutputAt === null && responsesEventCarriesOutput(data)) {
 +  bindUpstream(upstream) {
 +    upstream.onmessage = (event) => {
 +      if (this.closed || upstream !== this.upstream) return;
 +      const data =
 +        typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
-+      const terminalEvent = getTerminalResponseEvent(data, this.firstReply);
-+      this.firstReply = null;
++      const message = parseJsonRecord(data);
++      const terminalEvent = getTerminalResponseEvent(message, this.firstReply);
++      // Codex emits these session notices independently of model progress.
++      // Relay them, but do not mistake them for the reply to response.create.
++      if (message?.type !== "codex.rate_limits" && message?.type !== "codex.response.metadata") {
++        this.firstReply = null;
++      }
 +      if (this.turnSubmitted) {
-         if (this.turnFirstOutputAt === null && responsesEventCarriesOutput(data)) {
++        if (this.turnFirstOutputAt === null && responsesEventCarriesOutput(message)) {
            this.turnFirstOutputAt = Date.now();
          }
 -        const terminalEvent = getTerminalResponseEvent(data);
@@ -1644,12 +1872,12 @@ index 75af825..808f852 100644
 -        preparedBody: prepared.json.response,
 -      };
 -    })();
-+  closeCurrentUpstream(flushUntil) {
++  closeCurrentUpstream(flushUntil, afterClose) {
 +    const upstream = this.upstream;
 +    if (upstream) this.upstreamRetired = true;
 +    this.upstream = null;
 +    this.upstreamHandshakeKey = null;
-+    closeUpstream(upstream, flushUntil);
++    closeUpstream(upstream, flushUntil, afterClose);
 +  }
  
 -    return this.upstreamReady;
@@ -1687,7 +1915,7 @@ index 75af825..808f852 100644
    }
  
    sendPreparedResponse(upstream, message, preparedBody) {
-@@ -850,6 +1319,8 @@ class ResponsesWsSession {
+@@ -850,6 +1340,8 @@ class ResponsesWsSession {
        reasoning: { effort: preparedBody?.reasoning?.effort },
      };
      try {
@@ -1696,7 +1924,7 @@ index 75af825..808f852 100644
        upstream.send(serialized);
      } catch (error) {
        this.upstreamRequestIntent = null;
-@@ -857,92 +1328,215 @@ class ResponsesWsSession {
+@@ -857,111 +1349,223 @@ class ResponsesWsSession {
      }
    }
  
@@ -1704,7 +1932,7 @@ index 75af825..808f852 100644
 -    if (getResponseCreatePayload(message) !== null) {
 -      this.turnStartedAt = Date.now();
 -      this.turnFirstOutputAt = null;
-+  forwardClientMessage(message) {
++  forwardClientMessage(message, rawCreate) {
 +    const upstream = this.upstream;
 +    if (upstream && !isUpstreamOpen(upstream)) {
 +      this.handleUpstreamDisconnect(upstream, 1011, "", false);
@@ -1759,7 +1987,7 @@ index 75af825..808f852 100644
 +    const reused = upstream !== null;
 +    const started = Date.now();
 +    if (!reused || responseBody !== null) {
-+      return this.forwardPreparedMessage(message, responseBody).catch((error) =>
++      return this.forwardPreparedMessage(message, responseBody, rawCreate).catch((error) =>
 +        this.handleForwardError(error, reused, started)
 +      );
 +    }
@@ -1788,17 +2016,17 @@ index 75af825..808f852 100644
 +    }
 +  }
 +
-+  async forwardPreparedMessage(message, responseBody) {
++  async forwardPreparedMessage(message, responseBody, rawCreate) {
 +    if (responseBody === null) {
 +      throw new Error("First Responses WebSocket message must be response.create");
 +    }
 +    this.currentRequestBody = responseBody;
 +    this.forwardStage = "prepare";
-+    this.proxyEgressRetried = false;
++    this.preSendRetried = false;
 +    let prepared;
 +    while (!this.closed) {
 +      try {
-+        prepared = await this.runPrepare(responseBody);
++        prepared = await this.runPrepare(responseBody, rawCreate);
 +        break;
 +      } catch (error) {
 +        if (error?.code !== PROXY_EGRESS_CODE) throw error;
@@ -1836,16 +2064,14 @@ index 75af825..808f852 100644
 +
 +    const ready = upstream ?? await this.connectUpstream(handshake);
 +    if (!ready || this.closed || this.upstream !== ready) return;
-+    applyUpstreamTurnMetadata(preparedBody, handshake.turnMetadata);
 +    this.forwardStage = "send";
 +    this.sendPreparedResponse(ready, withPreparedResponseCreate(message, preparedBody), preparedBody);
 +  }
 +
-+  // Only prepare and the factory's pre-upgrade rejection can enter this path.
-+  // Share one retry budget across them, before invoking upstream.send at all.
++  // Prepare and all proven pre-send handshake failures share one retry.
 +  async handleProxyEgressFailure() {
 +    if (this.closed) return false;
-+    if (this.proxyEgressRetried) {
++    if (this.preSendRetried) {
 +      warnWsFailure(this.forwardStage, this.sessionId, PROXY_EGRESS_CODE, { status: 502 });
 +      const terminalMessage = this.sendFailure(PROXY_EGRESS_CODE, PROXY_EGRESS_MESSAGE);
        void this.persistHistory({
@@ -1861,7 +2087,8 @@ index 75af825..808f852 100644
        });
 -      this.close(1011, "upstream_connect_failed");
 +      this.closeCurrentUpstream();
-+      this.releaseLeaseId(this.leaseId);
++      this.upstreamRetired = true;
++      const leaseId = this.leaseId;
 +      this.leaseId = null;
 +      this.preparedContext = null;
 +      this.currentRequestBody = null;
@@ -1869,10 +2096,15 @@ index 75af825..808f852 100644
 +      this.firstReply = null;
 +      this.turnStartedAt = null;
 +      this.turnFirstOutputAt = null;
++      // Do not drain any queued full-input retry until the old hold is gone.
++      // If the release cannot be confirmed, close and let detached cleanup retry.
++      if (leaseId && !(await this.releaseLeaseId(leaseId))) {
++        this.close(1011, "lease_release_failed");
++      }
 +      return false;
      }
 +
-+    this.proxyEgressRetried = true;
++    this.preSendRetried = true;
 +    warnWsFailure("proxy_egress_retry", this.sessionId, PROXY_EGRESS_CODE, {
 +      phase: this.forwardStage,
 +      delayMs: PROXY_EGRESS_RETRY_DELAY_MS,
@@ -1916,7 +2148,7 @@ index 75af825..808f852 100644
 +      const code = "upstream_websocket_send_failed";
 +      warnWsFailure("send", this.sessionId, code, {
 +        reused, elapsedMs: Date.now() - started, status: 502, ...failureDiagnostics(error),
-       });
++      });
 +      void this.persistHistory({
 +        status: 502,
 +        success: false,
@@ -1945,7 +2177,7 @@ index 75af825..808f852 100644
 +        errorCode: failure.error.code,
 +        errorMessage: failure.error.message,
 +        terminalMessage: failure,
-+      });
+       });
 +      this.close(1008, "http_transport_required");
 +      return;
 +    }
@@ -1984,7 +2216,27 @@ index 75af825..808f852 100644
    }
  
    releaseLeaseId(leaseId) {
-@@ -970,16 +1564,14 @@ class ResponsesWsSession {
+-    if (!leaseId) return;
+-    void callInternal(
+-      this.fetchImpl,
+-      this.baseUrl,
+-      this.bridgeSecret,
+-      "release",
+-      { leaseId },
+-      this.forwarding
+-    )
+-      .then((response) => {
+-        if (!response.ok) throw new Error("lease release rejected");
+-      })
+-      .catch(() => {
+-        const retry = setTimeout(() => this.releaseLeaseId(leaseId), 1000);
+-        retry.unref?.();
+-      });
++    return releaseBridgeLease(this.fetchImpl, this.baseUrl, this.bridgeSecret, leaseId, this.forwarding);
+   }
+ 
+   async persistHistory({
+@@ -970,16 +1574,14 @@ class ResponsesWsSession {
      errorCode = null,
      errorMessage = null,
      terminalMessage = null,
@@ -2004,7 +2256,7 @@ index 75af825..808f852 100644
      const turnId = toStringOrNull(terminalMessage?.response?.id) || SESSION_TERMINAL_TURN_KEY;
      if (this.loggedTurnIds.has(turnId)) return;
      this.loggedTurnIds.add(turnId);
-@@ -988,58 +1580,71 @@ class ResponsesWsSession {
+@@ -988,58 +1590,72 @@ class ResponsesWsSession {
      if (turnId !== SESSION_TERMINAL_TURN_KEY) this.upstreamRequestIntent = null;
  
      const finishedAt = Date.now();
@@ -2068,21 +2320,22 @@ index 75af825..808f852 100644
 +      const post = () =>
 +        callInternal(this.fetchImpl, this.baseUrl, this.bridgeSecret, "log", payload, this.forwarding);
 +      let result = await post();
-+      if (result.status === 413 && isRecord(terminalMessage?.response)) {
-+        // Admission rejected the full record before persistence. Keep the real
-+        // request and usage, explicitly marking the omitted terminal details.
-+        const { id, model, status, usage } = terminalMessage.response;
-+        payload.terminalMessage = {
-+          type: terminalMessage.type,
-+          response: {
-+            id,
-+            model,
-+            status,
-+            usage,
-+            _omniroute_truncated: true,
-+            reason: "history_payload_too_large",
-+          },
-+        };
++      if (result.status === 413) {
++        // Admission rejected the full record before persistence. Keep usage,
++        // timing and outcome, and explicitly mark the omitted request/terminal
++        // details. This only retries the history write, never the model request.
++        const omitted = { _omniroute_truncated: true, reason: "history_payload_too_large" };
++        if (isRecord(terminalMessage?.response)) {
++          const { id, model, status, usage } = terminalMessage.response;
++          payload.terminalMessage = {
++            type: terminalMessage.type,
++            response: { id, model, status, usage, ...omitted },
++          };
++        }
++        if (isRecord(this.currentRequestBody)) {
++          const { model, service_tier, reasoning } = this.currentRequestBody;
++          payload.clientRequest = { model, service_tier, reasoning, ...omitted };
++        }
 +        result = await post();
 +      }
 +      if (!result.ok) {
@@ -2119,7 +2372,7 @@ index 75af825..808f852 100644
  
      const reasonBuffer = Buffer.from(reason, "utf8");
      const payload = Buffer.allocUnsafe(2 + reasonBuffer.length);
-@@ -1056,17 +1661,17 @@ class ResponsesWsSession {
+@@ -1056,17 +1672,23 @@ class ResponsesWsSession {
      }, 50).unref?.();
    }
  
@@ -2129,7 +2382,7 @@ index 75af825..808f852 100644
      this.closed = true;
 -    this.releaseLease();
 +    this.cancelProxyEgressRetry?.();
-+    this.releaseLeaseId(this.leaseId);
++    const leaseId = this.leaseId;
 +    this.leaseId = null;
      clearInterval(this.pingTimer);
      this.cleanupBuffers();
@@ -2138,13 +2391,19 @@ index 75af825..808f852 100644
 -    } catch {
 -      // ignore close races
 -    }
-+    // For a valid peer Close, give submitted writes a bounded chance to finish
-+    // before wreq-js closes. The downstream handshake never waits.
-+    this.closeCurrentUpstream(flushUpstream ? performance.now() + 50 : 0);
++    this.currentRequestBody = null;
++    this.preparedContext = null;
++    this.upstreamRequestIntent = null;
++    // Allow a valid peer Close to flush submitted writes briefly. Release
++    // only after initiating upstream close; downstream never waits for either.
++    this.closeCurrentUpstream(
++      flushUpstream ? performance.now() + 50 : 0,
++      leaseId ? () => this.releaseLeaseId(leaseId) : undefined
++    );
    }
  }
  
-@@ -1078,7 +1683,7 @@ export function createResponsesWsProxy({
+@@ -1078,7 +1700,7 @@ export function createResponsesWsProxy({
    pingIntervalMs = 25000,
    idleTimeoutMs = 90000,
    maxBufferBytes = DEFAULT_MAX_WS_BUFFER_BYTES,
@@ -2153,7 +2412,7 @@ index 75af825..808f852 100644
  } = {}) {
    if (!isText(baseUrl)) {
      throw new Error("createResponsesWsProxy requires a baseUrl");
-@@ -1086,6 +1691,10 @@ export function createResponsesWsProxy({
+@@ -1086,6 +1708,10 @@ export function createResponsesWsProxy({
    if (!isText(bridgeSecret)) {
      throw new Error("createResponsesWsProxy requires a bridgeSecret");
    }
@@ -2164,7 +2423,7 @@ index 75af825..808f852 100644
  
    return {
      isResponsesWsPath,
-@@ -1095,21 +1704,6 @@ export function createResponsesWsProxy({
+@@ -1095,21 +1721,6 @@ export function createResponsesWsProxy({
          return false;
        }
  
@@ -2186,7 +2445,7 @@ index 75af825..808f852 100644
        const upgradeHeader = String(req.headers.upgrade || "").toLowerCase();
        if (upgradeHeader !== "websocket") {
          writeHttpError(
-@@ -1167,12 +1761,27 @@ export function createResponsesWsProxy({
+@@ -1167,12 +1778,27 @@ export function createResponsesWsProxy({
            return true;
          }
  
@@ -2215,7 +2474,7 @@ index 75af825..808f852 100644
            "",
          ].join("\r\n");
 diff --git a/src/app/api/internal/codex-responses-ws/history.ts b/src/app/api/internal/codex-responses-ws/history.ts
-index 2f855e5..20a964e 100644
+index 2f855e529f..20a964e4ac 100644
 --- a/src/app/api/internal/codex-responses-ws/history.ts
 +++ b/src/app/api/internal/codex-responses-ws/history.ts
 @@ -37,13 +37,6 @@ function getTerminalMessage(body: JsonRecord): JsonRecord | null {
@@ -2244,7 +2503,7 @@ index 2f855e5..20a964e 100644
    const outcome = resolveOutcome(body, getErrorRecord(body, responseBody));
    const timestamp = getTimestamp(body.startedAt);
 diff --git a/src/app/api/internal/codex-responses-ws/route.ts b/src/app/api/internal/codex-responses-ws/route.ts
-index 210c29e..6e66b75 100644
+index 210c29e629..9178c1ba6c 100644
 --- a/src/app/api/internal/codex-responses-ws/route.ts
 +++ b/src/app/api/internal/codex-responses-ws/route.ts
 @@ -8,12 +8,22 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -2271,7 +2530,19 @@ index 210c29e..6e66b75 100644
  import { checkAndRefreshToken } from "@/sse/services/tokenRefresh";
  import { resolveCodexWsModelInfo } from "./modelResolution";
  import { isFeatureFlagEnabled, isRequireApiKeyEnabled } from "@/shared/utils/featureFlags";
-@@ -86,6 +96,8 @@ type CodexWsReasoningRoute = {
+@@ -28,7 +38,10 @@ import {
+ import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error.ts";
+ import { logger } from "@omniroute/open-sse/utils/logger.ts";
+ import { resolveProxyForConnection } from "@/lib/db/settings";
+-import { withCodexFingerprintCredentials } from "@omniroute/open-sse/config/codexIdentity.ts";
++import {
++  type CodexClientIdentity,
++  withCodexFingerprintCredentials,
++} from "@omniroute/open-sse/config/codexIdentity.ts";
+ import { withReasoningRuleContext } from "@omniroute/open-sse/utils/reasoningRuleContext.ts";
+ import { proxyConfigToUrl } from "@omniroute/open-sse/utils/proxyDispatcher.ts";
+ import {
+@@ -86,6 +99,8 @@ type CodexWsReasoningRoute = {
    routingTags: ReturnType<typeof resolveRequestRoutingTags>;
  };
  
@@ -2280,7 +2551,33 @@ index 210c29e..6e66b75 100644
  type CodexWsCredentials = {
    credentials: NonNullable<Awaited<ReturnType<typeof checkAndRefreshToken>>>;
    leaseId: string;
-@@ -318,6 +330,14 @@ function jsonError(status: number, code: string, message: string) {
+@@ -115,6 +130,7 @@ const bridgePayloadSchema = z
+     headers: z.record(z.string(), z.unknown()).optional(),
+     handshake: z.record(z.string(), z.unknown()).optional(),
+     response: z.record(z.string(), z.unknown()).optional(),
++    responseCreateRaw: z.string().optional(),
+   })
+   .passthrough();
+ 
+@@ -122,6 +138,17 @@ function isRecord(value: unknown): value is JsonRecord {
+   return typeof value === "object" && value !== null && !Array.isArray(value);
+ }
+ 
++// Mirrors `getResponseCreatePayload()` in scripts/dev/responses-ws-proxy.mjs: the
++// bridge forwards the client's original frame text so a parsed body is never
++// re-serialized (which can inflate numbers such as 1e20 past the internal limit).
++function unwrapResponseCreatePayload(message: JsonRecord): JsonRecord {
++  if (isRecord(message.response)) return message.response;
++  if (isRecord(message.body)) return message.body;
++  if (isRecord(message.payload)) return message.payload;
++  const { type: _type, ...payload } = message;
++  return payload;
++}
++
+ function toStringOrNull(value: unknown): string | null {
+   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+ }
+@@ -318,6 +345,14 @@ function jsonError(status: number, code: string, message: string) {
    );
  }
  
@@ -2295,7 +2592,7 @@ index 210c29e..6e66b75 100644
  function normalizeUpstreamHeaders(headers: Record<string, string>): Record<string, string> {
    const result: Record<string, string> = {};
    for (const [key, value] of Object.entries(headers)) {
-@@ -367,6 +387,14 @@ async function authenticate(body: JsonRecord, { checkOrigin = false } = {}) {
+@@ -367,6 +402,14 @@ async function authenticate(body: JsonRecord, { checkOrigin = false } = {}) {
      return jsonError(403, "ws_origin_forbidden", "WebSocket origin not allowed");
    }
  
@@ -2310,7 +2607,7 @@ index 210c29e..6e66b75 100644
    return NextResponse.json({
      ok: true,
      authenticated: auth.authenticated,
-@@ -421,9 +449,16 @@ async function prepareReasoningRoute(
+@@ -421,9 +464,16 @@ async function prepareReasoningRoute(
    };
    let decision = await resolveReasoningRoutingRule(routeInput);
    if (decision) {
@@ -2328,7 +2625,7 @@ index 210c29e..6e66b75 100644
      if (decision.capability === "unsupported") {
        return {
          error: jsonError(
-@@ -433,13 +468,6 @@ async function prepareReasoningRoute(
+@@ -433,13 +483,6 @@ async function prepareReasoningRoute(
          ),
        };
      }
@@ -2342,7 +2639,7 @@ index 210c29e..6e66b75 100644
    }
    return { decision, intent: reasoningIntent, sourceModels, routingTags };
  }
-@@ -447,25 +475,32 @@ async function prepareReasoningRoute(
+@@ -447,25 +490,32 @@ async function prepareReasoningRoute(
  async function resolveCodexCredentials(
    provider: string,
    model: string,
@@ -2380,7 +2677,7 @@ index 210c29e..6e66b75 100644
      if (!leaseId) {
        excludedConnectionIds.push(credentials.connectionId);
        continue;
-@@ -475,7 +510,7 @@ async function resolveCodexCredentials(
+@@ -475,7 +525,7 @@ async function resolveCodexCredentials(
      try {
        refreshed = await checkAndRefreshToken(provider, credentials);
      } catch (error) {
@@ -2389,7 +2686,7 @@ index 210c29e..6e66b75 100644
        return {
          error: jsonError(
            502,
-@@ -486,7 +521,7 @@ async function resolveCodexCredentials(
+@@ -486,7 +536,7 @@ async function resolveCodexCredentials(
      }
  
      if (!refreshed?.accessToken) {
@@ -2398,7 +2695,7 @@ index 210c29e..6e66b75 100644
        return {
          error: jsonError(401, "codex_oauth_token_missing", "Codex OAuth access token is missing"),
        };
-@@ -506,11 +541,6 @@ async function resolveCodexCredentials(
+@@ -506,11 +556,6 @@ async function resolveCodexCredentials(
  async function resolveCodexRequestContext(
    body: JsonRecord
  ): Promise<CodexWsFailure | CodexWsRequestContext> {
@@ -2410,7 +2707,7 @@ index 210c29e..6e66b75 100644
    const authResponse = await authenticate(body);
    if (!authResponse.ok) return { error: authResponse };
  
-@@ -568,14 +598,21 @@ async function resolveCodexRequestContext(
+@@ -568,14 +613,21 @@ async function resolveCodexRequestContext(
  }
  
  async function resolveCodexUpstreamContext(
@@ -2434,7 +2731,7 @@ index 210c29e..6e66b75 100644
      return {
        error: jsonError(
          400,
-@@ -587,7 +624,8 @@ async function resolveCodexUpstreamContext(
+@@ -587,7 +639,8 @@ async function resolveCodexUpstreamContext(
    const credentialResult = await resolveCodexCredentials(
      provider,
      model,
@@ -2444,7 +2741,7 @@ index 210c29e..6e66b75 100644
    );
    if ("error" in credentialResult) return credentialResult;
    let reasoningDecision = context.decision;
-@@ -606,7 +644,7 @@ async function resolveCodexUpstreamContext(
+@@ -606,7 +659,7 @@ async function resolveCodexUpstreamContext(
          capabilityModel: `codex/${model}`,
        });
      } catch (error) {
@@ -2453,7 +2750,7 @@ index 210c29e..6e66b75 100644
        return {
          error: jsonError(
            502,
-@@ -616,7 +654,7 @@ async function resolveCodexUpstreamContext(
+@@ -616,7 +669,7 @@ async function resolveCodexUpstreamContext(
        };
      }
      if (reasoningDecision?.capability === "unsupported") {
@@ -2462,7 +2759,7 @@ index 210c29e..6e66b75 100644
        return {
          error: jsonError(
            400,
-@@ -636,11 +674,11 @@ async function resolveCodexUpstreamContext(
+@@ -636,62 +689,54 @@ async function resolveCodexUpstreamContext(
    };
  }
  
@@ -2472,21 +2769,32 @@ index 210c29e..6e66b75 100644
    apiKeyId?: string | null,
    provider?: string
 -): Promise<string | undefined> {
-+) {
-   try {
-     // #14531: resolve through the same full cascade the HTTP path uses
-     // (per-key → account → provider → combo → global, Proxy Registry first,
-@@ -653,45 +691,46 @@ async function resolveCodexProxy(
-       apiKeyId ?? undefined,
-       provider ?? undefined
-     );
+-  try {
+-    // #14531: resolve through the same full cascade the HTTP path uses
+-    // (per-key → account → provider → combo → global, Proxy Registry first,
+-    // legacy key_value store after). The previous networkProxy.resolveProxy()
+-    // read only the legacy store, so a proxy assigned in the Proxy Registry —
+-    // what the dashboard's provider/account/global "Set Proxy" modals write —
+-    // never reached the upstream WS connect and the bridge went out direct.
+-    const resolved = await resolveProxyForConnection(
+-      connectionId,
+-      apiKeyId ?? undefined,
+-      provider ?? undefined
+-    );
 -    return proxyConfigToUrl(resolved?.proxy ?? null) || undefined;
-+    return resolved?.proxy ?? null;
-   } catch (err) {
-     log.warn(`[codex-responses-ws] proxy resolution failed: ${sanitizeErrorMessage(err)}`);
+-  } catch (err) {
+-    log.warn(`[codex-responses-ws] proxy resolution failed: ${sanitizeErrorMessage(err)}`);
 -    return undefined;
-+    return null;
-   }
+-  }
++) {
++  // #14531: use the full HTTP proxy cascade (Proxy Registry and legacy store).
++  // A lookup failure is not the same as an explicit direct-egress result.
++  const resolved = await resolveProxyForConnection(
++    connectionId,
++    apiKeyId ?? undefined,
++    provider ?? undefined
++  );
++  return resolved.proxy;
  }
  
  async function prepare(body: JsonRecord) {
@@ -2538,7 +2846,7 @@ index 210c29e..6e66b75 100644
    if ("error" in upstream) return upstream.error;
    const {
      responseBody,
-@@ -703,13 +742,10 @@ async function prepare(body: JsonRecord) {
+@@ -703,13 +748,10 @@ async function prepare(body: JsonRecord) {
    } = upstream;
    const reasoningDecision = upstream.reasoningDecision;
  
@@ -2555,7 +2863,7 @@ index 210c29e..6e66b75 100644
      if (reasoningDecision) {
        const withDirective = attachReasoningRuleDirective(responseBodyWithMemory, reasoningDecision);
        reasoningRuleDirective = withDirective._omnirouteReasoningRule;
-@@ -735,7 +771,7 @@ async function prepare(body: JsonRecord) {
+@@ -735,7 +777,7 @@ async function prepare(body: JsonRecord) {
        responseBodyWithMemory,
        metadata?.codexServiceMode
      );
@@ -2564,7 +2872,7 @@ index 210c29e..6e66b75 100644
        withApiKeyCodexServiceMode(
          provider,
          withReasoningRuleContext(refreshedCredentials, reasoningRuleDirective),
-@@ -744,7 +780,7 @@ async function prepare(body: JsonRecord) {
+@@ -744,7 +786,7 @@ async function prepare(body: JsonRecord) {
        context.clientHeaders,
        responseBodyWithMemory
      );
@@ -2573,7 +2881,7 @@ index 210c29e..6e66b75 100644
        model,
        // This route already accepts native Responses input. Match HTTP passthrough
        // so the executor preserves custom tools and native tool-result history.
-@@ -755,22 +791,11 @@ async function prepare(body: JsonRecord) {
+@@ -755,62 +797,89 @@ async function prepare(body: JsonRecord) {
      transformed.model = model;
      delete transformed.stream;
      delete transformed.stream_options;
@@ -2589,30 +2897,62 @@ index 210c29e..6e66b75 100644
 -  let headers: Record<string, string>;
 -  let proxy: string | undefined;
 -  try {
++    const executorHeaders = executor.buildHeaders(credentialsWithFingerprint, true);
++    const identity = credentialsWithFingerprint.providerSpecificData?.codexClientIdentity as
++      | CodexClientIdentity
++      | undefined;
++    const turnMetadataHeader = "x-codex-turn-metadata";
++    const clientMetadata = transformed.client_metadata;
++    // Only session convergence generates fresh executor metadata for this create.
++    // In off mode the executor header can still describe the downstream upgrade's turn.
++    if (
++      identity?.turnId &&
++      identity.clientPresentedIdentity &&
++      isRecord(clientMetadata) &&
++      !Object.hasOwn(clientMetadata, turnMetadataHeader)
++    ) {
++      clientMetadata[turnMetadataHeader] = executorHeaders[turnMetadataHeader];
++    }
++
      // The HTTP/SSE path merges per-model upstreamHeaders and connection custom headers after the
      // executor's own headers; without the same merge here a per-model `Version` override that
      // unlocks a model over HTTP never reaches the WS upgrade (ChatGPT answers model_not_found).
 -    headers = normalizeUpstreamHeaders(
+-      applyResponsesWsUpstreamHeaders(executor.buildHeaders(credentialsWithFingerprint, true), {
 +    const headers = normalizeUpstreamHeaders(
-       applyResponsesWsUpstreamHeaders(executor.buildHeaders(credentialsWithFingerprint, true), {
++      applyResponsesWsUpstreamHeaders(executorHeaders, {
          provider,
          model,
-@@ -782,35 +807,54 @@ async function prepare(body: JsonRecord) {
-     // WebSocket too. #14531: resolve it through the full per-connection
-     // cascade (Proxy Registry + legacy store, per-key → account → provider →
-     // combo → global) the HTTP path uses, not just the legacy key_value map.
--    proxy = await resolveCodexProxy(
-+    const proxyConfig = await resolveCodexProxyConfig(
-       refreshedCredentials.connectionId,
-       metadata?.id ?? null,
-       provider
+         providerSpecificData: refreshedCredentials.providerSpecificData,
+       })
      );
+ 
+-    // #5611: apply the configured proxy to the upstream Codex Responses
+-    // WebSocket too. #14531: resolve it through the full per-connection
+-    // cascade (Proxy Registry + legacy store, per-key → account → provider →
+-    // combo → global) the HTTP path uses, not just the legacy key_value map.
+-    proxy = await resolveCodexProxy(
+-      refreshedCredentials.connectionId,
+-      metadata?.id ?? null,
+-      provider
+-    );
 +    let proxy: string | undefined;
 +    try {
-+      proxy = proxyConfigToUrl(proxyConfig) || undefined;
++      const proxyConfig = await resolveCodexProxyConfig(
++        refreshedCredentials.connectionId,
++        metadata?.id ?? null,
++        provider
++      );
++      const proxyUrl = proxyConfigToUrl(proxyConfig);
++      // A non-empty binding without a usable URL is unresolved egress, not direct.
++      if (proxyConfig && !proxyUrl) {
++        throw new Error("[codex-responses-ws] configured proxy has no usable egress URL");
++      }
++      proxy = proxyUrl || undefined;
 +    } catch {
-+      // A proxy was selected, but could not be set up. Do not silently go direct
-+      // or expose its credentials. A bound lease still belongs to the bridge.
++      // Neither a failed lookup nor an invalid proxy may become direct egress.
++      // Only release a lease acquired by this prepare; the bridge owns a bound lease.
++      log.warn("[codex-responses-ws] could not resolve or configure proxy egress");
 +      if (!existingLease) releaseCodexWsLease(leaseId);
 +      return jsonError(
 +        502,
@@ -2670,7 +3010,7 @@ index 210c29e..6e66b75 100644
  }
  
  export async function POST(request: Request) {
-@@ -822,12 +866,18 @@ export async function POST(request: Request) {
+@@ -822,15 +891,35 @@ export async function POST(request: Request) {
  
    let body: JsonRecord;
    try {
@@ -2691,8 +3031,25 @@ index 210c29e..6e66b75 100644
      return jsonError(400, "invalid_json", "Request body must be JSON");
    }
  
++  if (body.action === "prepare" && typeof body.responseCreateRaw === "string") {
++    let parsed: unknown;
++    try {
++      parsed = JSON.parse(body.responseCreateRaw);
++    } catch {
++      return jsonError(400, "invalid_json", "responseCreateRaw must be valid JSON");
++    }
++    if (!isRecord(parsed)) {
++      return jsonError(400, "invalid_json", "responseCreateRaw must be a JSON object");
++    }
++    body.response = unwrapResponseCreatePayload(parsed);
++    delete body.responseCreateRaw;
++  }
++
+   const action = typeof body.action === "string" ? body.action : "";
+   if (action === "authenticate") {
+     return authenticate(body, { checkOrigin: true });
 diff --git a/src/shared/middleware/bodySizeGuard.ts b/src/shared/middleware/bodySizeGuard.ts
-index a1ec7ba..1793409 100644
+index a1ec7bab87..1793409fce 100644
 --- a/src/shared/middleware/bodySizeGuard.ts
 +++ b/src/shared/middleware/bodySizeGuard.ts
 @@ -60,6 +60,9 @@ type BodySizeRule = {
@@ -2706,7 +3063,7 @@ index a1ec7ba..1793409 100644
      prefix: "/api/modality-bridge/video/extract",
      limit: MAX_BODY_BYTES_VIDEO_BRIDGE_BROKER,
 diff --git a/src/sse/handlers/chat.ts b/src/sse/handlers/chat.ts
-index bcea3f9..7801785 100644
+index bcea3f95a4..780178566e 100644
 --- a/src/sse/handlers/chat.ts
 +++ b/src/sse/handlers/chat.ts
 @@ -226,6 +226,7 @@ import {
@@ -2728,7 +3085,7 @@ index bcea3f9..7801785 100644
        if (museOwner) {
          const museDelayMs = muse.museRetryDelay(
 diff --git a/src/sse/handlers/chat/responsePolicies.ts b/src/sse/handlers/chat/responsePolicies.ts
-index 86aa9d2..4cbd728 100644
+index 86aa9d27d1..4cbd72816a 100644
 --- a/src/sse/handlers/chat/responsePolicies.ts
 +++ b/src/sse/handlers/chat/responsePolicies.ts
 @@ -1,18 +1,23 @@
@@ -2759,7 +3116,7 @@ index 86aa9d2..4cbd728 100644
 +  );
  }
 diff --git a/src/sse/handlers/chatHelpers.ts b/src/sse/handlers/chatHelpers.ts
-index 3a5ca9f..133c63c 100644
+index 3a5ca9fb2a..133c63cd0e 100644
 --- a/src/sse/handlers/chatHelpers.ts
 +++ b/src/sse/handlers/chatHelpers.ts
 @@ -22,6 +22,11 @@ import { updateProviderCredentials } from "../services/tokenRefresh";
@@ -2804,7 +3161,7 @@ index 3a5ca9f..133c63c 100644
    try {
      await logProxyJournal({
 diff --git a/src/sse/handlers/chatPredicates.ts b/src/sse/handlers/chatPredicates.ts
-index 6932ec7..fe5f91a 100644
+index 6932ec7a7b..fe5f91a4a2 100644
 --- a/src/sse/handlers/chatPredicates.ts
 +++ b/src/sse/handlers/chatPredicates.ts
 @@ -8,6 +8,7 @@ import { getTrustedLocalRateLimitResponse } from "@omniroute/open-sse/services/r
@@ -2828,7 +3185,7 @@ index 6932ec7..fe5f91a 100644
      !isChatGptWebBridgeFailure(provider, result.error) &&
      !isLocalExecutionError(result.error) &&
 diff --git a/src/sse/services/auth.ts b/src/sse/services/auth.ts
-index 941b565..e75e5a1 100644
+index 941b565838..e75e5a1a14 100644
 --- a/src/sse/services/auth.ts
 +++ b/src/sse/services/auth.ts
 @@ -1717,9 +1717,17 @@ export async function getProviderCredentials(
@@ -2865,7 +3222,7 @@ index 941b565..e75e5a1 100644
        if (a.authType !== "oauth" || b.authType !== "oauth") return 0;
        const priorityDelta = (a.priority || 999) - (b.priority || 999);
 diff --git a/src/sse/services/codexWsLease.ts b/src/sse/services/codexWsLease.ts
-index 0f91e3c..898c316 100644
+index 0f91e3cb9a..898c316795 100644
 --- a/src/sse/services/codexWsLease.ts
 +++ b/src/sse/services/codexWsLease.ts
 @@ -4,7 +4,7 @@ import {
@@ -2916,7 +3273,7 @@ index 0f91e3c..898c316 100644
  }
  
 diff --git a/src/sse/services/credentialSelectionOptions.ts b/src/sse/services/credentialSelectionOptions.ts
-index 344c5ce..9c17247 100644
+index 344c5ceab5..9c172475a3 100644
 --- a/src/sse/services/credentialSelectionOptions.ts
 +++ b/src/sse/services/credentialSelectionOptions.ts
 @@ -10,6 +10,8 @@ export interface CredentialSelectionOptions {
@@ -2929,10 +3286,10 @@ index 344c5ce..9c17247 100644
    preferredConnectionIds?: string[] | null;
    /** The pin was chosen by the operator for this request (x-omniroute-connection), not derived by a combo. */
 diff --git a/tests/unit/14531-codex-ws-registry-proxy.test.ts b/tests/unit/14531-codex-ws-registry-proxy.test.ts
-index 30ca686..632ff40 100644
+index 30ca686c88..07cfe299b1 100644
 --- a/tests/unit/14531-codex-ws-registry-proxy.test.ts
 +++ b/tests/unit/14531-codex-ws-registry-proxy.test.ts
-@@ -28,9 +28,11 @@ delete process.env.HTTPS_PROXY;
+@@ -28,10 +28,14 @@ delete process.env.HTTPS_PROXY;
  delete process.env.HTTP_PROXY;
  delete process.env.ALL_PROXY;
  
@@ -2942,20 +3299,28 @@ index 30ca686..632ff40 100644
  const proxiesDb = await import("../../src/lib/db/proxies.ts");
 +const { setProxyForLevel } = await import("../../src/lib/db/settings.ts");
  const { POST } = await import("../../src/app/api/internal/codex-responses-ws/route.ts");
++const { acquireCodexWsLease, getCodexWsLeaseConnectionId, releaseCodexWsLease } =
++  await import("../../src/sse/services/codexWsLease.ts");
  
  let connectionId = "";
-@@ -54,8 +56,8 @@ test.after(() => {
+ 
+@@ -54,8 +58,8 @@ test.after(() => {
    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
  });
  
 -async function prepareProxyField(): Promise<string | undefined> {
 -  const result = await POST(
-+function prepareCodexWs() {
++function prepareCodexWs(existingLeaseId?: string) {
 +  return POST(
      new Request("http://omniroute.local/api/internal/codex-responses-ws", {
        method: "POST",
        headers: {
-@@ -70,6 +72,10 @@ async function prepareProxyField(): Promise<string | undefined> {
+@@ -66,10 +70,15 @@ async function prepareProxyField(): Promise<string | undefined> {
+         action: "prepare",
+         requestUrl: "http://omniroute.local/v1/responses",
+         headers: {},
++        existingLeaseId,
+         response: { model: "codex/gpt-5.5", input: "hello" },
        }),
      })
    );
@@ -2966,7 +3331,7 @@ index 30ca686..632ff40 100644
    const body = await result.json();
    assert.equal(result.status, 200, JSON.stringify(body));
    // Release the per-account WS lease so the next prepare() is not starved.
-@@ -136,7 +142,6 @@ test("a Proxy Registry assignment at the global scope reaches the WS prepare res
+@@ -136,7 +145,6 @@ test("a Proxy Registry assignment at the global scope reaches the WS prepare res
  });
  
  test("control: a legacy key_value provider proxy still reaches the WS prepare response", async () => {
@@ -2974,7 +3339,7 @@ index 30ca686..632ff40 100644
    const { invalidateProxyCache } = await import("../../open-sse/utils/networkProxy.ts");
    await setProxyForLevel("provider", "codex", "http://legacy-proxy.local:8888");
    invalidateProxyCache();
-@@ -154,3 +159,20 @@ test("control: with nothing configured the prepare response carries no proxy", a
+@@ -154,3 +162,80 @@ test("control: with nothing configured the prepare response carries no proxy", a
    const proxy = await prepareProxyField();
    assert.equal(proxy, undefined);
  });
@@ -2995,8 +3360,68 @@ index 30ca686..632ff40 100644
 +  }
 +  assert.equal(await prepareProxyField(), undefined, "the next prepare can take a fresh lease");
 +});
++
++test("a configured proxy without a usable host fails WS prepare instead of going direct", async () => {
++  await setProxyForLevel("provider", "codex", { type: "http" });
++  try {
++    const result = await prepareCodexWs();
++    assert.equal(result.status, 502);
++    const body = await result.json();
++    assert.equal(body.error.code, "proxy_egress_unreachable");
++    assert.equal(body.error.message, "Could not establish configured proxy egress.");
++    assert.equal(body.proxy, undefined);
++    assert.equal(body.leaseId, undefined);
++  } finally {
++    await setProxyForLevel("provider", "codex", null);
++  }
++  assert.equal(await prepareProxyField(), undefined, "the next prepare can take a fresh lease");
++});
++
++test("a proxy lookup failure denies WS prepare and only releases a newly acquired lease", async (t) => {
++  await setProxyForLevel("provider", "codex", "http://proxy-required.local:8080");
++  const db = core.getDbInstance();
++  const prepare = db.prepare.bind(db);
++  let failedLookups = 0;
++  const prepareStub = t.mock.method(db, "prepare", (sql: string) => {
++    if (sql.includes("SELECT provider, proxy_enabled, per_key_proxy_enabled")) {
++      failedLookups++;
++      throw new Error(
++        "proxy lookup unavailable: http://private-user:private-pass@proxy-required.local"
++      );
++    }
++    return prepare(sql);
++  });
++  const assertFailure = async (result: Response) => {
++    assert.equal(result.status, 502);
++    assert.deepEqual(await result.json(), {
++      error: {
++        code: "proxy_egress_unreachable",
++        message: "Could not establish configured proxy egress.",
++      },
++    });
++  };
++  try {
++    await assertFailure(await prepareCodexWs());
++    const lease = await acquireCodexWsLease(connectionId, 1);
++    assert.ok(lease, "the failed prepare released its new one-slot lease");
++    try {
++      await assertFailure(await prepareCodexWs(lease));
++      assert.equal(
++        getCodexWsLeaseConnectionId(lease),
++        connectionId,
++        "bound lease is owned by the bridge"
++      );
++    } finally {
++      releaseCodexWsLease(lease);
++    }
++    assert.equal(failedLookups, 2);
++  } finally {
++    prepareStub.mock.restore();
++    await setProxyForLevel("provider", "codex", null);
++  }
++});
 diff --git a/tests/unit/body-size-guard.test.ts b/tests/unit/body-size-guard.test.ts
-index 089b725..e79f615 100644
+index 089b72588c..e79f615b19 100644
 --- a/tests/unit/body-size-guard.test.ts
 +++ b/tests/unit/body-size-guard.test.ts
 @@ -1,5 +1,9 @@
@@ -3074,7 +3499,7 @@ index 089b725..e79f615 100644
    assert.equal(
      getBodySizeLimit("/api/v1/responses", { maxBodySizeMb: 10 }),
 diff --git a/tests/unit/codex-account-catalog-routing.test.ts b/tests/unit/codex-account-catalog-routing.test.ts
-index cf646bd..227c832 100644
+index cf646bdafa..227c832140 100644
 --- a/tests/unit/codex-account-catalog-routing.test.ts
 +++ b/tests/unit/codex-account-catalog-routing.test.ts
 @@ -234,10 +234,15 @@ test("Codex forced and API-key restricted selection cannot bypass the account in
@@ -3096,20 +3521,28 @@ index cf646bd..227c832 100644
      new Request("http://localhost/api/v1/models")
 diff --git a/tests/unit/codex-http-proxy-egress.test.ts b/tests/unit/codex-http-proxy-egress.test.ts
 new file mode 100644
-index 0000000..e75ea20
+index 0000000000..871877373a
 --- /dev/null
 +++ b/tests/unit/codex-http-proxy-egress.test.ts
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,390 @@
 +import assert from "node:assert/strict";
 +import { setImmediate as nextTurn } from "node:timers/promises";
 +import test, { type TestContext } from "node:test";
++import { errors as undiciErrors } from "undici";
++import type { WreqResponse } from "../../open-sse/utils/tlsClient.ts";
 +import { createChatPipelineHarness } from "../integration/_chatPipelineHarness.ts";
 +
 +// Set up the isolated data directory before loading modules in the chat pipeline.
 +const harness = await createChatPipelineHarness("codex-http-proxy-egress");
 +const { dispatchGuarded } = await import("../../open-sse/executors/dispatchPin.ts");
-+const { proxyFetch, resolveProxyForRequest, runWithProxyContext } =
-+  await import("../../open-sse/utils/proxyFetch.ts");
++const {
++  proxyFetch,
++  resolveProxyForRequest,
++  runWithProxyContext,
++  runWithTlsTracking,
++  setTlsClientForTest,
++} = await import("../../open-sse/utils/proxyFetch.ts");
++const { TlsClient } = await import("../../open-sse/utils/tlsClient.ts");
 +const { isCodexProxyEgressError } = await import("../../open-sse/utils/codexProxyEgress.ts");
 +const { getConnectionLatencyStats } =
 +  await import("../../open-sse/services/connectionLatencyTracker.ts");
@@ -3126,12 +3559,20 @@ index 0000000..e75ea20
 +const proxyHost = `${proxy.host}:${proxy.port}`;
 +const model = "codex/gpt-5.5";
 +
++function socketError(code: string) {
++  return Object.assign(
++    new Error(`sensitive socket details at http://${proxy.username}:${proxy.password}@${proxyHost}`),
++    { code }
++  );
++}
++
 +function transportError(code: string) {
++  return new TypeError("fetch failed", { cause: socketError(code) });
++}
++
++function proxyConnectError() {
 +  return new TypeError("fetch failed", {
-+    cause: Object.assign(
-+      new Error(`sensitive socket details at http://${proxy.username}:${proxy.password}@${proxyHost}`),
-+      { code }
-+    ),
++    cause: new undiciErrors.ProxyConnectionError(socketError("UND_ERR_SOCKET")),
 +  });
 +}
 +
@@ -3148,6 +3589,28 @@ index 0000000..e75ea20
 +        return send(forwarded);
 +      },
 +    });
++  });
++  return attempts;
++}
++
++function mockTlsProxy(t: TestContext, send: (attempt: number) => Promise<WreqResponse>) {
++  process.env.ENABLE_TLS_FINGERPRINT = "true";
++  const priorProviders = process.env.TLS_FINGERPRINT_PROVIDERS;
++  process.env.TLS_FINGERPRINT_PROVIDERS = "codex";
++  const attempts: Array<{ url: string; options?: Record<string, unknown>; proxy: unknown }> = [];
++  const client = new TlsClient(async (sessionOptions) => ({
++    async fetch(url, options) {
++      attempts.push({ url, options, proxy: sessionOptions.proxy });
++      return send(attempts.length);
++    },
++    close() {},
++  }));
++  setTlsClientForTest(client);
++  t.after(async () => {
++    setTlsClientForTest(null);
++    if (priorProviders === undefined) delete process.env.TLS_FINGERPRINT_PROVIDERS;
++    else process.env.TLS_FINGERPRINT_PROVIDERS = priorProviders;
++    await client.closeAll();
 +  });
 +  return attempts;
 +}
@@ -3202,14 +3665,14 @@ index 0000000..e75ea20
 +});
 +test.after(() => harness.cleanup());
 +
-+test("an explicit Codex HTTP pre-send failure retries once after exactly 3000 ms on the same proxy and POST", { timeout: 10_000 }, async (t) => {
++test("an Undici CONNECT socket failure retries once after exactly 3000 ms on the same proxy and POST", { timeout: 10_000 }, async (t) => {
 +  const first = Promise.withResolvers<void>();
 +  let sends = 0;
 +  const attempts = mockProxy(t, async () => {
 +    if (++sends === 1) {
 +      t.mock.timers.enable({ apis: ["setTimeout"] });
 +      first.resolve();
-+      throw transportError("ECONNREFUSED");
++      throw proxyConnectError();
 +    }
 +    return Response.json({ recovered: true });
 +  });
@@ -3239,7 +3702,7 @@ index 0000000..e75ea20
 +        t.mock.timers.enable({ apis: ["setTimeout"] });
 +        first.resolve();
 +      }
-+      throw transportError("ECONNREFUSED");
++      throw proxyConnectError();
 +    });
 +    const pending = harness.handleChat(chatRequest(stream));
 +    await Promise.race([first.promise, pending.then(() => assert.fail("no proxy attempt"))]);
@@ -3310,6 +3773,125 @@ index 0000000..e75ea20
 +  assert.equal(attempts.length, 2);
 +});
 +
++test("Codex does not retry a consumed request body even after a failed CONNECT", async (t) => {
++  const body = new ReadableStream<Uint8Array>({
++    start(controller) {
++      controller.enqueue(new TextEncoder().encode("ping"));
++      controller.close();
++    },
++  });
++  const attempts = mockProxy(t, async () => {
++    await body.getReader().read();
++    throw proxyConnectError();
++  });
++  await assert.rejects(
++    runWithProxyContext(
++      proxy,
++      () => dispatchGuarded("codex", target, { method: "POST", body }),
++      { codexHttpEgress: true }
++    ),
++    isCodexProxyEgressError
++  );
++  assert.equal(attempts.length, 1);
++});
++
++for (const recovers of [true, false]) {
++  test(`Codex retries a structured TLS pre-send failure on the same transport (recovers=${recovers})`, { timeout: 10_000 }, async (t) => {
++    const first = Promise.withResolvers<void>();
++    const dispatcher = mockProxy(t, async () => assert.fail("TLS retry changed transport"));
++    const attempts = mockTlsProxy(t, async (attempt) => {
++      if (attempt === 1) {
++        t.mock.timers.enable({ apis: ["setTimeout"] });
++        first.resolve();
++        throw socketError("ECONNREFUSED");
++      }
++      if (!recovers) throw socketError("ECONNREFUSED");
++      return new Response(null, { status: 204 });
++    });
++    const signal = new AbortController().signal;
++    const pending = runWithTlsTracking({ provider: "codex", sessionScope: "test-account" }, () =>
++      httpPost(signal)
++    );
++    const result = recovers
++      ? pending.then(({ result, tlsFingerprintUsed }) => {
++          assert.equal(result.status, 204);
++          assert.equal(tlsFingerprintUsed, true);
++        })
++      : assert.rejects(pending, isCodexProxyEgressError);
++    await Promise.race([first.promise, result.then(() => assert.fail("no TLS attempt"))]);
++    await nextTurn();
++    t.mock.timers.tick(2999);
++    await nextTurn();
++    assert.equal(attempts.length, 1);
++    t.mock.timers.tick(1);
++    await result;
++    assert.equal(attempts.length, 2);
++    assert.deepEqual(attempts[0], attempts[1]);
++    assert.match(String(attempts[1].proxy), /127\.0\.0\.1:18991/);
++    assert.equal(attempts[1].url, target);
++    assert.equal(attempts[1].options?.method, "POST");
++    assert.equal(attempts[1].options?.body, JSON.stringify({ input: "ping" }));
++    assert.equal(attempts[1].options?.signal, signal);
++    assert.equal(typeof attempts[1].options?.timeout, "number");
++    assert.equal(dispatcher.length, 0);
++  });
++}
++
++for (const structuredSocket of [true, false]) {
++  test(`Codex never retries an ambiguous TLS failure (structuredSocket=${structuredSocket})`, async (t) => {
++    const dispatcher = mockProxy(t, async () => assert.fail("TLS failure changed transport"));
++    const attempts = mockTlsProxy(t, async () => {
++      if (structuredSocket) throw socketError("UND_ERR_SOCKET");
++      throw new Error("request failed: ECONNREFUSED (opaque native failure)");
++    });
++    await assert.rejects(
++      runWithTlsTracking({ provider: "codex", sessionScope: "test-account" }, () => httpPost()),
++      structuredSocket ? isCodexProxyEgressError : { code: "TLS_FINGERPRINT_FAILED" }
++    );
++    assert.equal(attempts.length, 1);
++    assert.equal(dispatcher.length, 0);
++  });
++}
++
++test("Codex never retries TLS first-byte failures or spends the retry budget after headers", async (t) => {
++  const watchdogMs = process.env.TLS_FIRST_BYTE_WATCHDOG_MS;
++  process.env.TLS_FIRST_BYTE_WATCHDOG_MS = "1000";
++  t.after(() => {
++    if (watchdogMs === undefined) delete process.env.TLS_FIRST_BYTE_WATCHDOG_MS;
++    else process.env.TLS_FIRST_BYTE_WATCHDOG_MS = watchdogMs;
++  });
++  const dispatcher = mockProxy(t, async () => assert.fail("TLS failure changed transport"));
++  const attempts = mockTlsProxy(t, async (attempt) => {
++    if (attempt !== 1) throw socketError("ECONNREFUSED");
++    return new Response(
++      new ReadableStream({
++        pull(controller) {
++          controller.error(socketError("ECONNREFUSED"));
++        },
++      })
++    );
++  });
++  await runWithTlsTracking({ provider: "codex", sessionScope: "test-account" }, () =>
++    runWithProxyContext(
++      proxy,
++      async () => {
++        await assert.rejects(
++          dispatchGuarded("codex", target, { method: "POST", body: "first" }),
++          (error: Error & { code?: string }) =>
++            error.code === "ECONNREFUSED" && !isCodexProxyEgressError(error)
++        );
++        await assert.rejects(
++          dispatchGuarded("codex", target, { method: "POST", body: "follow-up" }),
++          isCodexProxyEgressError
++        );
++      },
++      { codexHttpEgress: true }
++    )
++  );
++  assert.equal(attempts.length, 2);
++  assert.equal(dispatcher.length, 0);
++});
++
 +test("a genuine quota refusal still blocks the next Codex model request even if its code matches the local egress code", async (t) => {
 +  await seedProxiedConnection();
 +  const attempts = mockProxy(t, async () =>
@@ -3334,7 +3916,7 @@ index 0000000..e75ea20
 +  assert.equal(attempts.length, 1, "model quota must prevent another upstream call");
 +});
 diff --git a/tests/unit/codex-responses-ws-custom-tools.test.ts b/tests/unit/codex-responses-ws-custom-tools.test.ts
-index e6b25a0..99133a5 100644
+index e6b25a004e..99133a5304 100644
 --- a/tests/unit/codex-responses-ws-custom-tools.test.ts
 +++ b/tests/unit/codex-responses-ws-custom-tools.test.ts
 @@ -25,13 +25,8 @@ test.before(async () => {
@@ -3380,8 +3962,165 @@ index e6b25a0..99133a5 100644
  test("a reused WebSocket preserves a custom tool through call, result and final response", async () => {
    const sent: Array<Record<string, unknown>> = [];
    const call = {
+diff --git a/tests/unit/codex-responses-ws-fingerprint.test.ts b/tests/unit/codex-responses-ws-fingerprint.test.ts
+index 77a56c1f12..7b859ace6c 100644
+--- a/tests/unit/codex-responses-ws-fingerprint.test.ts
++++ b/tests/unit/codex-responses-ws-fingerprint.test.ts
+@@ -25,17 +25,13 @@ test.after(() => {
+   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+ });
+ 
+-test("Codex internal websocket bridge prepare preserves original OAuth identity in off mode", async () => {
+-  await createProviderConnection({
+-    provider: "codex",
+-    authType: "oauth",
+-    name: "Codex WS off",
+-    accessToken: "oauth-token",
+-    isActive: true,
+-    testStatus: "active",
+-    providerSpecificData: { codexFingerprintMode: "off" },
+-  });
++const TURN_METADATA = "x-codex-turn-metadata";
+ 
++async function prepare(
++  headers: Record<string, string>,
++  clientMetadata?: Record<string, string>,
++  existingLeaseId?: string
++) {
+   const response = await POST(
+     new Request("http://omniroute.local/api/internal/codex-responses-ws", {
+       method: "POST",
+@@ -46,14 +42,124 @@ test("Codex internal websocket bridge prepare preserves original OAuth identity
+       body: JSON.stringify({
+         action: "prepare",
+         requestUrl: "http://omniroute.local/v1/responses",
+-        headers: { "session-id": "client-session", "thread-id": "client-thread" },
+-        response: { model: "codex/gpt-5.5", input: "hello" },
++        headers,
++        response: { model: "codex/gpt-5.5", input: "hello", client_metadata: clientMetadata },
++        existingLeaseId,
+       }),
+     })
+   );
+   const body = await response.json();
++  assert.equal(response.status, 200, JSON.stringify(body));
++  return body;
++}
+ 
++async function prepareRaw(responseCreateRaw: string, existingLeaseId?: string) {
++  const response = await POST(
++    new Request("http://omniroute.local/api/internal/codex-responses-ws", {
++      method: "POST",
++      headers: {
++        "content-type": "application/json",
++        "x-omniroute-ws-bridge-secret": "bridge-secret",
++      },
++      body: JSON.stringify({
++        action: "prepare",
++        requestUrl: "http://omniroute.local/v1/responses",
++        headers: { "session-id": "client-session" },
++        responseCreateRaw,
++        existingLeaseId,
++      }),
++    })
++  );
++  const body = await response.json();
+   assert.equal(response.status, 200, JSON.stringify(body));
+-  assert.equal(body.headers["session-id"], "client-session");
+-  assert.equal(body.headers["thread-id"], "client-thread");
++  return body;
++}
++
++async function codexConnection(providerSpecificData: Record<string, unknown>) {
++  await createProviderConnection({
++    provider: "codex",
++    authType: "oauth",
++    name: "Codex WS",
++    accessToken: "oauth-token",
++    isActive: true,
++    testStatus: "active",
++    providerSpecificData,
++  });
++}
++
++test("Codex internal websocket bridge prepare preserves original OAuth identity in off mode", async () => {
++  await codexConnection({ codexFingerprintMode: "off" });
++  const upgradeTurn = JSON.stringify({ turn_id: "turn-a" });
++  const clientHeaders = {
++    "session-id": "client-session",
++    "thread-id": "client-thread",
++    [TURN_METADATA]: upgradeTurn,
++  };
++  const first = await prepare(clientHeaders);
++  assert.equal(first.headers["session-id"], "client-session");
++  assert.equal(first.headers["thread-id"], "client-thread");
++  assert.equal(first.headers[TURN_METADATA], upgradeTurn);
++  assert.equal(first.response.client_metadata, undefined);
++
++  const partial = { "x-codex-turn-state": "sticky" };
++  const later = await prepare(clientHeaders, partial, first.leaseId);
++  assert.equal(later.headers[TURN_METADATA], upgradeTurn);
++  assert.deepEqual(later.response.client_metadata, partial);
++});
++
++for (const mode of ["session", "full"]) {
++  test(`Codex websocket prepare keeps ${mode}-mode turn identity fresh on a reused lease`, async () => {
++    const upgradeOverride = JSON.stringify({ turn_id: "static-upstream-override" });
++    await codexConnection({
++      codexFingerprintMode: mode,
++      customHeaders: { [TURN_METADATA]: upgradeOverride },
++    });
++    const clientHeaders = { "session-id": "client-session" };
++    const first = await prepare(clientHeaders, {
++      [TURN_METADATA]: JSON.stringify({ request_kind: "turn" }),
++    });
++    const second = await prepare(
++      clientHeaders,
++      { "x-codex-turn-state": "sticky" },
++      first.leaseId
++    );
++    assert.equal(second.leaseId, first.leaseId);
++    assert.equal(first.headers[TURN_METADATA], upgradeOverride);
++    assert.equal(second.headers[TURN_METADATA], upgradeOverride);
++
++    const firstMetadata = first.response.client_metadata;
++    const secondMetadata = second.response.client_metadata;
++    const firstTurn = JSON.parse(firstMetadata[TURN_METADATA]);
++    const secondTurn = JSON.parse(secondMetadata[TURN_METADATA]);
++    assert.equal(firstTurn.turn_id, firstMetadata.turn_id);
++    assert.equal(secondTurn.turn_id, secondMetadata.turn_id);
++    assert.notEqual(firstTurn.turn_id, secondTurn.turn_id);
++    assert.equal(firstTurn.request_kind, "turn");
++    assert.equal(secondTurn.request_kind, undefined);
++    assert.equal(secondMetadata["x-codex-turn-state"], "sticky");
++  });
++}
++
++test("prepare unwraps responseCreateRaw without re-adding the frame type", async () => {
++  await codexConnection({ codexFingerprintMode: "off" });
++
++  const plain = await prepareRaw(
++    JSON.stringify({ model: "codex/gpt-5.5", input: "raw hello" })
++  );
++  assert.deepEqual(plain.response.input, [
++    { type: "message", role: "user", content: [{ type: "input_text", text: "raw hello" }] },
++  ]);
++  assert.equal(Object.hasOwn(plain.response, "type"), false);
++
++  const wrapped = await prepareRaw(
++    JSON.stringify({
++      type: "response.create",
++      response: { model: "codex/gpt-5.5", input: "wrapped hello" },
++    }),
++    plain.leaseId
++  );
++  assert.deepEqual(wrapped.response.input, [
++    { type: "message", role: "user", content: [{ type: "input_text", text: "wrapped hello" }] },
++  ]);
++  assert.equal(Object.hasOwn(wrapped.response, "type"), false);
+ });
 diff --git a/tests/unit/codex-ws-lease-contract.test.ts b/tests/unit/codex-ws-lease-contract.test.ts
-index 99144bd..3793093 100644
+index 99144bdb19..379309362b 100644
 --- a/tests/unit/codex-ws-lease-contract.test.ts
 +++ b/tests/unit/codex-ws-lease-contract.test.ts
 @@ -7,7 +7,10 @@
@@ -3645,7 +4384,7 @@ index 99144bd..3793093 100644
 +  assert.equal(await expectPrepared(prepare(continuation), connectionId), leaseId);
 +});
 diff --git a/tests/unit/codex-ws-policy-enforcement-6564.test.ts b/tests/unit/codex-ws-policy-enforcement-6564.test.ts
-index 3cf85bc..0f85366 100644
+index 3cf85bc3e0..0f85366f1f 100644
 --- a/tests/unit/codex-ws-policy-enforcement-6564.test.ts
 +++ b/tests/unit/codex-ws-policy-enforcement-6564.test.ts
 @@ -17,18 +17,24 @@
@@ -3819,10 +4558,34 @@ index 3cf85bc..0f85366 100644
 +  assert.match(rejectedBody.error.message ?? "", /HTTP\/SSE Responses/);
  });
 diff --git a/tests/unit/responses-ws-proxy-compression-parity.test.ts b/tests/unit/responses-ws-proxy-compression-parity.test.ts
-index 013f202..39bba43 100644
+index 013f202994..422bde2d48 100644
 --- a/tests/unit/responses-ws-proxy-compression-parity.test.ts
 +++ b/tests/unit/responses-ws-proxy-compression-parity.test.ts
-@@ -98,6 +98,7 @@ test("#8052: every logical response.create turn on a reused WS should hit the in
+@@ -23,6 +23,23 @@ import http from "node:http";
+ 
+ const { createResponsesWsProxy } = await import("../../scripts/dev/responses-ws-proxy.mjs");
+ 
++// The bridge sends the client's original frame text; unwrap it the same way the route does.
++function preparePayload(body: Record<string, any>): Record<string, any> {
++  if (typeof body.responseCreateRaw === "string") {
++    const parsed = JSON.parse(body.responseCreateRaw);
++    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
++      for (const key of ["response", "body", "payload"]) {
++        if (parsed[key] && typeof parsed[key] === "object" && !Array.isArray(parsed[key])) {
++          return parsed[key];
++        }
++      }
++      const { type: _type, ...rest } = parsed;
++      return rest;
++    }
++  }
++  return body.response ?? {};
++}
++
+ function listen(server: http.Server): Promise<number> {
+   return new Promise((resolve) => {
+     server.listen(0, "127.0.0.1", () => {
+@@ -98,10 +115,11 @@ test("#8052: every logical response.create turn on a reused WS should hit the in
              upstreamUrl: "wss://chatgpt.com/backend-api/codex/responses",
              headers: { Authorization: "Bearer upstream-token" },
              connectionId: "conn_1",
@@ -3830,29 +4593,79 @@ index 013f202..39bba43 100644
              provider: "codex",
              account: "codex@example.com",
              model: "gpt-5.4-mini",
+-            response: { ...body.response, model: "gpt-5.4-mini", stream: undefined },
++            response: { ...preparePayload(body), model: "gpt-5.4-mini", stream: undefined },
+           })
+         );
+         return;
 diff --git a/tests/unit/responses-ws-proxy-error-sanitization.test.mjs b/tests/unit/responses-ws-proxy-error-sanitization.test.mjs
-index 5b975fc..22f2a96 100644
+index 5b975fceba..116b90217b 100644
 --- a/tests/unit/responses-ws-proxy-error-sanitization.test.mjs
 +++ b/tests/unit/responses-ws-proxy-error-sanitization.test.mjs
-@@ -82,6 +82,7 @@ test(
+@@ -7,6 +7,23 @@ import assert from "node:assert/strict";
+ 
+ const { createResponsesWsProxy } = await import("../../scripts/dev/responses-ws-proxy.mjs");
+ 
++// The bridge sends the client's original frame text; unwrap it the same way the route does.
++function preparePayload(body) {
++  if (body && typeof body.responseCreateRaw === "string") {
++    const parsed = JSON.parse(body.responseCreateRaw);
++    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
++      for (const key of ["response", "body", "payload"]) {
++        if (parsed[key] && typeof parsed[key] === "object" && !Array.isArray(parsed[key])) {
++          return parsed[key];
++        }
++      }
++      const { type: _type, ...rest } = parsed;
++      return rest;
++    }
++  }
++  return body?.response ?? {};
++}
++
+ function fakeSocket() {
+   const socket = {
+     writable: true,
+@@ -82,9 +99,10 @@ test(
              upstreamUrl: "wss://chatgpt.com/backend-api/codex/responses",
              headers: {},
              connectionId: "conn_1",
 +            leaseId: "lease_1",
              provider: "codex",
              model: "gpt-5.5",
-             response: { ...body.response, model: "gpt-5.5" },
+-            response: { ...body.response, model: "gpt-5.5" },
++            response: { ...preparePayload(body), model: "gpt-5.5" },
+           })
+         );
+       } else {
 diff --git a/tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs b/tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs
 new file mode 100644
-index 0000000..f6f26fa
+index 0000000000..8fe4eb4af7
 --- /dev/null
 +++ b/tests/unit/responses-ws-proxy-lifecycle-diagnostics.test.mjs
-@@ -0,0 +1,1484 @@
+@@ -0,0 +1,1762 @@
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import { EventEmitter } from "node:events";
 +import { createResponsesWsProxy } from "../../scripts/dev/responses-ws-proxy.mjs";
 +import { checkBodySize, getBodySizeLimit } from "../../src/shared/middleware/bodySizeGuard.ts";
++
++// The bridge sends the client's original frame text; unwrap it the same way the route does.
++function preparePayload(body) {
++  if (body && typeof body.responseCreateRaw === "string") {
++    const parsed = JSON.parse(body.responseCreateRaw);
++    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
++      for (const key of ["response", "body", "payload"]) {
++        if (parsed[key] && typeof parsed[key] === "object" && !Array.isArray(parsed[key])) {
++          return parsed[key];
++        }
++      }
++      const { type: _type, ...rest } = parsed;
++      return rest;
++    }
++  }
++  return body?.response ?? {};
++}
 +
 +const secret = "credential-user:credential-password@private-host";
 +const bodySecret = "private-prompt-body";
@@ -3909,7 +4722,7 @@ index 0000000..f6f26fa
 +  });
 +}
 +
-+async function harness(t, { admit, prepare, factory, log, maxBufferBytes, maxMessageBytes } = {}) {
++async function harness(t, { admit, prepare, factory, log, release, maxBufferBytes, maxMessageBytes } = {}) {
 +  const calls = [];
 +  const warnings = [];
 +  const originalWarn = console.warn;
@@ -3931,6 +4744,7 @@ index 0000000..f6f26fa
 +    calls.push(request);
 +    if (request.action === "prepare") return prepare ? prepare(request) : json(prepared);
 +    if (request.action === "log") return log ? log(request) : json({});
++    if (request.action === "release" && release) return release(request, options.signal);
 +    return json({});
 +  };
 +  const proxy = createResponsesWsProxy({
@@ -4017,7 +4831,7 @@ index 0000000..f6f26fa
 +    let connects = 0;
 +    const upstream = { send(data) { sent.push(JSON.parse(data)); }, close() {} };
 +    const h = await harness(t, {
-+      prepare: ({ response }) => json({ ...prepared, response }),
++      prepare: (request) => json({ ...prepared, response: preparePayload(request) }),
 +      factory: async () => { connects++; return upstream; },
 +    });
 +    const emit = (event) => upstream.onmessage({ data: JSON.stringify(event) });
@@ -4028,6 +4842,10 @@ index 0000000..f6f26fa
 +    emit(first);
 +    h.send({ previous_response_id: "resp-first", input: "delta" });
 +    await waitFor(() => sent.length === 2, "chained create");
++    const notice = { type: "codex.rate_limits" };
++    const metadata = { type: "codex.response.metadata", headers: { "x-models-etag": "test" } };
++    emit(notice);
++    emit(metadata);
 +    emit(rejection);
 +    h.send({ input: "full history" });
 +    await waitFor(() => sent.length === 3, "client full-input retry");
@@ -4042,7 +4860,7 @@ index 0000000..f6f26fa
 +    assert.deepEqual(logs.map((c) => c.status), [200, status, 200]);
 +    assert.equal(logs[1].errorCode, "previous_response_not_found");
 +    assert.deepEqual(logs[1].terminalMessage, rejection);
-+    assert.deepEqual(serverMessages(h.socket), [first, rejection, last]);
++    assert.deepEqual(serverMessages(h.socket), [first, notice, metadata, rejection, last]);
 +    assert.equal(h.calls.some((c) => c.action === "release"), false);
 +  });
 +}
@@ -4053,7 +4871,7 @@ index 0000000..f6f26fa
 +    let connects = 0;
 +    const upstream = { send(data) { sent.push(JSON.parse(data)); }, close() {} };
 +    const h = await harness(t, {
-+      prepare: ({ response }) => json({ ...prepared, response }),
++      prepare: (request) => json({ ...prepared, response: preparePayload(request) }),
 +      factory: async () => { connects++; return upstream; },
 +    });
 +    h.send({ temperature: 0.5 });
@@ -4131,7 +4949,7 @@ index 0000000..f6f26fa
 +    let closes = 0;
 +    const upstream = { send(data) { sent.push(JSON.parse(data)); }, close() { closes++; } };
 +    const h = await harness(t, {
-+      prepare: ({ response }) => json({ ...prepared, response }),
++      prepare: (request) => json({ ...prepared, response: preparePayload(request) }),
 +      factory: async () => upstream,
 +    });
 +    h.send({ previous_response_id: "resp-old" });
@@ -4161,7 +4979,7 @@ index 0000000..f6f26fa
 +  const sent = [];
 +  const upstream = { send(data) { sent.push(JSON.parse(data).input); }, close() {} };
 +  const h = await harness(t, {
-+    prepare: ({ response }) => json({ ...prepared, response }),
++    prepare: (request) => json({ ...prepared, response: preparePayload(request) }),
 +    factory: async () => upstream,
 +  });
 +  h.send({ input: "first" });
@@ -4312,6 +5130,40 @@ index 0000000..f6f26fa
 +  assert.deepEqual(sent.slice(1), [first, second, third]);
 +});
 +
++test("dispatched wire bytes no longer consume backlog during the next prepare", async (t) => {
++  const firstPrepare = deferred();
++  const nextPrepare = deferred();
++  const second = clientFrame({ type: "response.create", model: "gpt-test", input: "x".repeat(256) });
++  const tail = clientFrame({ type: "test.event", sequence: 1 });
++  const more = clientFrame({ type: "test.event", sequence: 2, data: "y".repeat(160) });
++  const sent = [];
++  let prepares = 0;
++  const h = await harness(t, {
++    maxBufferBytes: second.length + tail.length,
++    prepare: () => (++prepares === 1 ? firstPrepare : nextPrepare).promise,
++    factory: async () => upstream,
++  });
++  const upstream = {
++    send(frame) {
++      const event = JSON.parse(frame);
++      sent.push(event);
++      if (event.type === "response.create") {
++        this.onmessage({ data: JSON.stringify({ type: "response.completed", response: { id: `r${sent.length}` } }) });
++      }
++    },
++    close() {},
++  };
++  h.send();
++  h.socket.emit("data", Buffer.concat([second, tail]));
++  firstPrepare.resolve(json(prepared));
++  await waitFor(() => prepares === 2, "queued create entered prepare");
++  // Only tail is pending. Keeping the whole first batch charged would close with 1009.
++  h.socket.emit("data", more);
++  nextPrepare.resolve(json(prepared));
++  await waitFor(() => sent.length === 4 || !h.socket.writable, "remaining frames");
++  assert.deepEqual(sent.map((event) => event.sequence ?? event.type), ["response.create", "response.create", 1, 2]);
++});
++
 +test("large TCP-segmented frames preserve queued wire order", { timeout: 5000 }, async (t) => {
 +  const pending = deferred();
 +  let connects = 0;
@@ -4351,6 +5203,22 @@ index 0000000..f6f26fa
 +  pending.resolve(json(prepared));
 +});
 +
++test("prepare forwards the client frame text verbatim as responseCreateRaw", async (t) => {
++  let prepareRequest;
++  const h = await harness(t, {
++    prepare: (request) => {
++      prepareRequest = request;
++      return json(prepared);
++    },
++  });
++  const raw = '{"type":"response.create","model":"gpt-test","input":"keep 1e20 literal","temperature":1e20}';
++  h.socket.emit("data", maskedFrame(Buffer.from(raw)));
++  await waitFor(() => prepareRequest, "prepare");
++  assert.equal(prepareRequest.responseCreateRaw, raw);
++  assert.ok(prepareRequest.responseCreateRaw.includes("1e20"));
++  assert.equal(Object.hasOwn(prepareRequest, "response"), false);
++});
++
 +test("the advertised byte limit admits fragmented UTF-8 exactly at the boundary", async (t) => {
 +  const message = { type: "response.create", model: "gpt-test", input: "é🙂" };
 +  const payload = Buffer.from(JSON.stringify(message));
@@ -4365,7 +5233,7 @@ index 0000000..f6f26fa
 +  h.socket.emit("data", Buffer.concat([first, empty, ping, final.subarray(0, 1)]));
 +  assert.equal(h.calls.some((call) => call.action === "prepare"), false);
 +  h.socket.emit("data", final.subarray(1));
-+  assert.equal(h.calls.find((call) => call.action === "prepare")?.response.input, message.input);
++  assert.equal(preparePayload(h.calls.find((call) => call.action === "prepare")).input, message.input);
 +  assert.equal(h.socket.writes[1][0] & 15, 0xa, "interleaved ping is not part of the message");
 +});
 +
@@ -4408,7 +5276,7 @@ index 0000000..f6f26fa
 +  }
 +  await waitFor(() => sends === 1 || !h.socket.writable, "full-size create");
 +  assert.equal(sends, 1);
-+  assert.equal(h.calls.find((call) => call.action === "prepare")?.response.input.length, input.length);
++  assert.equal(preparePayload(h.calls.find((call) => call.action === "prepare")).input.length, input.length);
 +
 +  const usage = { input_tokens: 29, output_tokens: 42 };
 +  upstream.onmessage({ data: JSON.stringify({
@@ -4451,42 +5319,67 @@ index 0000000..f6f26fa
 +  assert.equal(compact.terminalMessage.response.reason, "history_payload_too_large");
 +  assert.equal(compact.terminalMessage.response._omniroute_truncated, true);
 +  assert.equal(Object.hasOwn(compact.terminalMessage.response, "output"), false);
-+  assert.deepEqual(compact.clientRequest, full.clientRequest);
++  assert.equal(compact.clientRequest._omniroute_truncated, true);
++  assert.equal(compact.clientRequest.reason, "history_payload_too_large");
++  assert.equal(compact.clientRequest.model, full.clientRequest.model);
++  assert.equal(Object.hasOwn(compact.clientRequest, "input"), false);
 +  assert.deepEqual(serverMessages(h.socket), [terminal], "only history detail is truncated");
 +  assert.deepEqual(h.warnings, []);
 +});
 +
-+test("an established upstream receives an application frame before a same-read Close", { timeout: 5000 }, async (t) => {
-+  const events = [];
-+  const upstream = {
-+    bufferedAmount: 0,
-+    send(data) {
-+      const message = JSON.parse(data);
-+      if (message.type === "response.create") {
-+        events.push({ type: "send", data: message });
-+        return;
-+      }
-+      this.bufferedAmount++;
-+      setImmediate(() => {
-+        events.push({ type: "send", data: message });
-+        this.bufferedAmount--;
-+      });
-+    },
-+    close() { events.push({ type: "close" }); },
-+  };
-+  const h = await harness(t, {
-+    factory: async () => upstream,
++for (const drain of [true, false]) {
++  test(`same-read Close releases only after ${drain ? "buffered upstream writes drain" : "the upstream flush deadline"}`, async (t) => {
++    t.mock.timers.enable({ apis: ["setTimeout"] });
++    let now = 0;
++    t.mock.method(performance, "now", () => now);
++    const events = [];
++    let flush;
++    const upstream = {
++      bufferedAmount: 0,
++      send(data) {
++        const message = JSON.parse(data);
++        if (message.type === "response.create") {
++          events.push({ type: "send", data: message });
++          return;
++        }
++        this.bufferedAmount++;
++        flush = () => {
++          events.push({ type: "send", data: message });
++          this.bufferedAmount--;
++        };
++      },
++      close() { events.push({ type: "close" }); },
++    };
++    const h = await harness(t, {
++      factory: async () => upstream,
++      release: ({ leaseId }) => {
++        events.push({ type: "release", leaseId });
++        return json({ ok: true, released: true });
++      },
++    });
++    h.send();
++    await flushBridge();
++    assert.equal(events.length, 1);
++    const message = { type: "input_audio_buffer.append", audio: "YWJj" };
++    const closeFrame = Buffer.from([0x88, 0x80, 1, 2, 3, 4]);
++    h.socket.emit("data", Buffer.concat([clientFrame(message), closeFrame]));
++    assert.equal(h.socket.writable, false, "downstream Close does not await the upstream write");
++    assert.ok(h.socket.writes.some((frame) => Buffer.isBuffer(frame) && (frame[0] & 15) === 8));
++    now = 5;
++    t.mock.timers.tick(5);
++    assert.equal(events.length, 1, "the buffered write still owns the upstream and its lease");
++    if (drain) flush();
++    const elapsed = drain ? 5 : 45;
++    now += elapsed;
++    t.mock.timers.tick(elapsed);
++    await flushBridge();
++    assert.deepEqual(events.slice(1), [
++      ...(drain ? [{ type: "send", data: message }] : []),
++      { type: "close" },
++      { type: "release", leaseId: prepared.leaseId },
++    ]);
 +  });
-+  h.send();
-+  await waitFor(() => events.some((event) => event.type === "send"), "initial upstream send");
-+  const message = { type: "input_audio_buffer.append", audio: "YWJj" };
-+  const closeFrame = Buffer.from([0x88, 0x80, 1, 2, 3, 4]);
-+  h.socket.emit("data", Buffer.concat([clientFrame(message), closeFrame]));
-+  assert.equal(h.socket.writable, false, "downstream Close does not await the upstream write");
-+  await waitFor(() => events.some((event) => event.type === "close"), "upstream close");
-+  assert.deepEqual(events.slice(1), [{ type: "send", data: message }, { type: "close" }]);
-+  assert.ok(h.socket.writes.some((frame) => Buffer.isBuffer(frame) && (frame[0] & 15) === 8));
-+});
++}
 +
 +test("asynchronous upstream error closes immediately and records a safe failure", { timeout: 5000 }, async (t) => {
 +  let upstream;
@@ -4654,7 +5547,7 @@ index 0000000..f6f26fa
 +    let connects = 0;
 +    const upstream = { send(data) { sent.push(JSON.parse(data)); }, close() {} };
 +    const h = await harness(t, {
-+      prepare: ({ response }) => json({ ...prepared, response }),
++      prepare: (request) => json({ ...prepared, response: preparePayload(request) }),
 +      factory: async () => { connects++; return upstream; },
 +    });
 +    h.send({ input: "interrupt this turn" });
@@ -4739,7 +5632,7 @@ index 0000000..f6f26fa
 +              ...(prepares === 2 ? change.headers : {}),
 +            },
 +            ...(prepares === 2 && !change.headers ? change : {}),
-+            response: { ...request.response, prompt_cache_key: "prepared-cache" },
++            response: { ...preparePayload(request), prompt_cache_key: "prepared-cache" },
 +          });
 +        },
 +        factory: async () => {
@@ -4788,7 +5681,7 @@ index 0000000..f6f26fa
 +      headers: ++prepares === 1
 +        ? { Authorization: `Bearer ${secret}`, "X-Test": "value" }
 +        : { "x-test": "value", authorization: `Bearer ${secret}` },
-+      response: request.response,
++      response: preparePayload(request),
 +    }),
 +    factory: async () => {
 +      const upstream = { sent: [], send(frame) { this.sent.push(JSON.parse(frame)); }, close() {} };
@@ -4825,14 +5718,16 @@ index 0000000..f6f26fa
 +  const preparedTurnIds = [];
 +  const upstreams = [];
 +  const h = await harness(t, {
-+    prepare: ({ response }) => {
-+      // The route runs this same convergence on each create. Its upgrade
-+      // metadata gets a fresh UUID even when the account and route stay fixed.
++    prepare: (request) => {
++      const response = preparePayload(request);
++      // Prepare owns the frame metadata; the proxy only forwards it and
++      // ignores the independently prepared turn header for socket reuse.
 +      const { providerSpecificData: { codexClientIdentity: identity } } =
 +        withCodexFingerprintCredentials(credentials, clientHeaders, response);
 +      const headers = { ...prepared.headers };
 +      applyCodexClientIdentityHeaders(headers, identity);
 +      applyCodexClientMetadata(response, identity);
++      response.client_metadata[metadataHeader] ??= headers[metadataHeader];
 +      preparedHeaders.push(headers[metadataHeader]);
 +      preparedTurnIds.push(identity.turnId);
 +      return json({ ...prepared, headers, response });
@@ -4887,6 +5782,54 @@ index 0000000..f6f26fa
 +  assert.equal(h.calls.filter((c) => c.action === "release").length, 0);
 +});
 +
++test("upgrade turn metadata never fills a later Codex create when fingerprinting is off", { timeout: 5000 }, async (t) => {
++  const metadataHeader = "x-codex-turn-metadata";
++  const upgradeTurn = JSON.stringify({ turn_id: "turn-a", sandbox_mode: "read-only" });
++  const upstreams = [];
++  const h = await harness(t, {
++    // Fingerprint-off prepare preserves the native frame and returns the
++    // original downstream upgrade header again even on later turns.
++    prepare: (request) => json({
++      ...prepared,
++      headers: { ...prepared.headers, [metadataHeader]: upgradeTurn },
++      response: preparePayload(request),
++    }),
++    factory: async (_url, { headers }) => {
++      const upstream = {
++        upgradeTurnMetadata: headers[metadataHeader],
++        sent: [],
++        send(frame) { this.sent.push(JSON.parse(frame)); },
++        close() {},
++      };
++      upstreams.push(upstream);
++      return upstream;
++    },
++  });
++  const turns = [
++    { [metadataHeader]: upgradeTurn },
++    undefined,
++    { "x-codex-turn-state": "state-c" },
++    { [metadataHeader]: JSON.stringify({ request_kind: "turn" }) },
++  ];
++  for (const [index, client_metadata] of turns.entries()) {
++    const anchor = index === 0 ? {} : { previous_response_id: `resp-${index - 1}` };
++    h.send({ ...anchor, client_metadata });
++    await waitFor(() => upstreams[0]?.sent.length === index + 1 || !h.socket.writable, `create ${index + 1}`);
++    assert.equal(upstreams.length, 1);
++    const upstream = upstreams[0];
++    assert.equal(upstream.upgradeTurnMetadata, upgradeTurn);
++    assert.equal(upstream.sent[index].previous_response_id, anchor.previous_response_id);
++    assert.deepEqual(upstream.sent[index].client_metadata, client_metadata);
++    upstream.onmessage({
++      data: JSON.stringify({
++        type: "response.completed",
++        response: { id: `resp-${index}`, status: "completed" },
++      }),
++    });
++    await waitFor(() => h.calls.filter((c) => c.action === "log").length === index + 1, `history ${index + 1}`);
++  }
++});
++
 +test("restored image input reaches the upstream once without doubling the prepare payload", async (t) => {
 +  const image = `data:image/png;base64,${"A".repeat(64 * 1024)}`;
 +  const input = [{ role: "user", content: [{ type: "input_image", image_url: image }] }];
@@ -4895,7 +5838,7 @@ index 0000000..f6f26fa
 +    prepare: (request) => {
 +      // A single input plus the small bridge envelope fits; a second image copy does not.
 +      if (Buffer.byteLength(JSON.stringify(request)) > image.length + 4096) return json({}, 413);
-+      return json({ ...prepared, response: request.response });
++      return json({ ...prepared, response: preparePayload(request) });
 +    },
 +    factory: async () => ({ send(frame) { sent.push(JSON.parse(frame)); }, close() {} }),
 +  });
@@ -4907,7 +5850,7 @@ index 0000000..f6f26fa
 +test("a first create with previous_response_id is not treated as a known stale continuation", { timeout: 5000 }, async (t) => {
 +  const sent = [];
 +  const h = await harness(t, {
-+    prepare: (request) => json({ ...prepared, response: request.response }),
++    prepare: (request) => json({ ...prepared, response: preparePayload(request) }),
 +    factory: async () => ({ send(frame) { sent.push(JSON.parse(frame)); }, close() {} }),
 +  });
 +  h.send({ previous_response_id: "resp-existing" });
@@ -5070,11 +6013,13 @@ index 0000000..f6f26fa
 +  for (const chainedRecovery of [false, true]) {
 +    test(`exhausted proxy egress (${firstPhase} → ${lastPhase}) ${chainedRecovery ? "rejects a retired continuation" : "recovers with full input"}`, async (t) => {
 +      t.mock.timers.enable({ apis: ["setTimeout"] });
++      const releasePending = deferred();
 +      const upstreams = [];
 +      let failedPrepares = 0;
 +      let failedConnects = 0;
 +      const h = await harness(t, {
-+        prepare: ({ response }) => {
++        prepare: (request) => {
++          const response = preparePayload(request);
 +          if (response.input === "fail") {
 +            const phase = ++failedPrepares === 1 ? firstPhase : lastPhase;
 +            if (phase === "prepare") {
@@ -5085,6 +6030,7 @@ index 0000000..f6f26fa
 +          const leaseId = response.input === "initial" ? prepared.leaseId : "fresh-lease";
 +          return json({ ...prepared, leaseId, response });
 +        },
++        release: () => chainedRecovery ? json({ ok: true, released: true }) : releasePending.promise,
 +        factory: async (_url, { proxy }) => {
 +          if (proxy) {
 +            failedConnects++;
@@ -5122,8 +6068,6 @@ index 0000000..f6f26fa
 +
 +      t.mock.timers.tick(1);
 +      await flushBridge();
-+      t.mock.timers.tick(3000);
-+      await flushBridge();
 +      assert.equal(failedPrepares, firstPhase === "prepare" ? 2 : 1);
 +      assert.equal(failedConnects, firstPhase === "connect" ? 2 : lastPhase === "connect" ? 1 : 0);
 +      assert.equal(h.socket.writable, true);
@@ -5144,7 +6088,7 @@ index 0000000..f6f26fa
 +      assert.deepEqual(upstreams[0].sent.map((m) => m.input), ["initial"]);
 +      assert.deepEqual(h.calls.filter((c) => c.action === "release").map((c) => c.leaseId), [prepared.leaseId]);
 +      assert.deepEqual(
-+        h.calls.filter((c) => c.action === "prepare" && c.response.input === "fail")
++        h.calls.filter((c) => c.action === "prepare" && preparePayload(c).input === "fail")
 +          .map((c) => c.existingLeaseId),
 +        Array(failedPrepares).fill(prepared.leaseId)
 +      );
@@ -5172,7 +6116,14 @@ index 0000000..f6f26fa
 +      ];
 +      h.send({ input: fullInput });
 +      await flushBridge();
++      assert.equal(h.calls.filter((c) => c.action === "prepare").length, 1 + failedPrepares);
++      assert.equal(upstreams.length, 1);
++      releasePending.resolve(json({ ok: true, released: true }));
++      await flushBridge();
 +      assert.equal(h.calls.filter((c) => c.action === "prepare").at(-1).existingLeaseId, undefined);
++      assert.ok(h.calls.filter((c) => c.action === "prepare").every(
++        (c) => c.headers.authorization === `Bearer ${secret}`
++      ));
 +      assert.deepEqual(upstreams[1].sent, [{ type: "response.create", model: "gpt-test", input: fullInput }]);
 +      const recovered = complete(upstreams[1], "recovered-response");
 +      h.send({ input: "new items", previous_response_id: recovered.response.id });
@@ -5190,6 +6141,129 @@ index 0000000..f6f26fa
 +      assert.ok(logs.every((c) => c.sessionId === log.sessionId));
 +    });
 +  }
++}
++
++for (const [first, last] of [
++  ["closed", "proxy"],
++  ["proxy", "closed"],
++  ["prepare", "closed"],
++  ["prepare", "EOF"],
++]) {
++  test(`mixed pre-send failures (${first} → ${last}) get one shared retry`, async (t) => {
++    t.mock.timers.enable({ apis: ["setTimeout"] });
++    let prepares = 0;
++    let sends = 0;
++    let closes = 0;
++    const connects = [];
++    const planned = first === "prepare" ? [last] : [first, last];
++    const h = await harness(t, {
++      prepare: () => {
++        if (++prepares === 1 && first === "prepare") {
++          return json({ error: { code: proxyEgressCode } }, 502);
++        }
++        return json(last === "EOF" ? prepared : { ...prepared, proxy: configuredProxy });
++      },
++      factory: (_url, { headers }) => {
++        assert.deepEqual(headers, prepared.headers);
++        const failure = planned[connects.length];
++        connects.push(failure);
++        if (failure === "proxy") throw nativeProxyTunnelFailure();
++        if (failure === "EOF") throw upgradeConnectEof();
++        return {
++          readyState: failure === "closed" ? 3 : 1,
++          send() { sends++; },
++          close() { closes++; },
++        };
++      },
++    });
++    h.send();
++    await flushBridge();
++    if (first !== "closed") {
++      assert.deepEqual(serverMessages(h.socket), []);
++      assert.equal(connects.length, first === "prepare" ? 0 : 1);
++      t.mock.timers.tick(3000);
++      await flushBridge();
++    }
++    assert.equal(prepares, first === "prepare" ? 2 : 1);
++    assert.deepEqual(connects, planned);
++    assert.equal(sends, 0);
++    assert.equal(closes, planned.filter((failure) => failure === "closed").length);
++    const errorCode = last === "proxy" ? proxyEgressCode : "upstream_websocket_connect_failed";
++    assert.deepEqual(serverMessages(h.socket).map((m) => m.response.error.code), [errorCode]);
++    assert.deepEqual(h.calls.filter((c) => c.action === "log").map((c) => c.errorCode), [errorCode]);
++    assert.deepEqual(h.calls.filter((c) => c.action === "release").map((c) => c.leaseId), [prepared.leaseId]);
++    assert.equal(h.warnings.length, 2);
++    if (last === "proxy") {
++      h.send({ previous_response_id: "stale-anchor" });
++      await flushBridge();
++      assert.equal(h.socket.writable, false);
++      assert.equal(prepares, 1, "no delta is prepared for a retired route");
++    }
++  });
++}
++
++for (const outcome of ["rejected", "network error", "timeout", "client Close"]) {
++  test(`proxy recovery drops queued input on release ${outcome}`, async (t) => {
++    t.mock.timers.enable({ apis: ["setTimeout"] });
++    const pending = deferred();
++    const attempts = [];
++    let held = true;
++    let connects = 0;
++    const h = await harness(t, {
++      prepare: () => json({ ...prepared, proxy: configuredProxy }),
++      factory: () => { connects++; throw nativeProxyTunnelFailure(); },
++      release: (_request, signal) => {
++        attempts.push(signal);
++        if (attempts.length === 1) {
++          return pending.promise.then((response) => {
++            if (response.ok) held = false;
++            return response;
++          });
++        }
++        held = false;
++        return json({ ok: true, released: true });
++      },
++    });
++    h.send();
++    await flushBridge();
++    t.mock.timers.tick(3000);
++    await flushBridge();
++    assert.equal(attempts.length, 1);
++    h.send({ input: "queued full-input recovery" });
++    await flushBridge();
++    assert.equal(h.socket.writable, true);
++    assert.equal(h.calls.filter((c) => c.action === "prepare").length, 1);
++
++    if (outcome === "client Close") {
++      h.socket.emit("data", Buffer.from([0x88, 0x80, 1, 2, 3, 4]));
++      assert.equal(h.socket.writable, false, "peer Close is not blocked by release");
++      pending.resolve(json({ ok: true, released: true }));
++    } else if (outcome === "timeout") {
++      t.mock.timers.tick(999);
++      await flushBridge();
++      assert.equal(h.socket.writable, true);
++      t.mock.timers.tick(1);
++    } else {
++      pending.resolve(outcome === "rejected" ? json({}, 500) : Promise.reject(new Error(leak)));
++    }
++    await flushBridge();
++    assert.equal(h.socket.writable, false);
++    const close = h.socket.writes.at(-1);
++    assert.equal(close[0] & 15, 8);
++    assert.equal(close.readUInt16BE(2), outcome === "client Close" ? 1000 : 1011);
++    t.mock.timers.tick(1000);
++    await flushBridge();
++    if (outcome === "timeout") {
++      assert.equal(attempts[0].aborted, true);
++      pending.resolve(json({ ok: true, released: false }));
++    }
++    assert.equal(held, false);
++    assert.equal(attempts.length, outcome === "client Close" ? 1 : 2);
++    assert.equal(h.calls.filter((c) => c.action === "prepare").length, 1);
++    assert.ok(h.calls.filter((c) => c.action === "release").every((c) => c.leaseId === prepared.leaseId));
++    assert.equal(connects, 2);
++    assert.deepEqual(serverMessages(h.socket).map((m) => m.response.error.code), [proxyEgressCode]);
++  });
 +}
 +
 +test("closing downstream during the proxy delay cancels the retry and releases the lease", async (t) => {
@@ -5333,7 +6407,7 @@ index 0000000..f6f26fa
 +  });
 +}
 diff --git a/tests/unit/responses-ws-proxy-multi-turn-history.test.ts b/tests/unit/responses-ws-proxy-multi-turn-history.test.ts
-index c7985a6..6c298e7 100644
+index c7985a6c6b..e58e3f3083 100644
 --- a/tests/unit/responses-ws-proxy-multi-turn-history.test.ts
 +++ b/tests/unit/responses-ws-proxy-multi-turn-history.test.ts
 @@ -23,6 +23,7 @@ process.env.DATA_DIR = testDataDir;
@@ -5344,7 +6418,40 @@ index c7985a6..6c298e7 100644
  const { persistResponsesWsCallHistory } = await import(
    "../../src/app/api/internal/codex-responses-ws/history.ts"
  );
-@@ -115,6 +116,7 @@ test("#7388: a reused Responses WebSocket connection logs both of two logical tu
+@@ -36,6 +37,23 @@ test.after(() => {
+ 
+ const { createResponsesWsProxy } = await import("../../scripts/dev/responses-ws-proxy.mjs");
+ 
++// The bridge sends the client's original frame text; unwrap it the same way the route does.
++function preparePayload(body: Record<string, any>): Record<string, any> {
++  if (typeof body.responseCreateRaw === "string") {
++    const parsed = JSON.parse(body.responseCreateRaw);
++    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
++      for (const key of ["response", "body", "payload"]) {
++        if (parsed[key] && typeof parsed[key] === "object" && !Array.isArray(parsed[key])) {
++          return parsed[key];
++        }
++      }
++      const { type: _type, ...rest } = parsed;
++      return rest;
++    }
++  }
++  return body.response ?? {};
++}
++
+ function listen(server: http.Server): Promise<number> {
+   return new Promise((resolve) => {
+     server.listen(0, "127.0.0.1", () => {
+@@ -107,7 +125,7 @@ test("#7388: a reused Responses WebSocket connection logs both of two logical tu
+ 
+       if (body.action === "prepare") {
+         // Deliberately disagree with the client on both turns: badges describe wire intent.
+-        const fast = body.response.service_tier !== "priority";
++        const fast = preparePayload(body).service_tier !== "priority";
+         res.writeHead(200, { "content-type": "application/json" });
+         res.end(
+           JSON.stringify({
+@@ -115,11 +133,12 @@ test("#7388: a reused Responses WebSocket connection logs both of two logical tu
              upstreamUrl: "wss://chatgpt.com/backend-api/codex/responses",
              headers: { Authorization: "Bearer upstream-token" },
              connectionId: "conn_1",
@@ -5352,7 +6459,13 @@ index c7985a6..6c298e7 100644
              provider: "codex",
              account: "codex@example.com",
              model: "gpt-5.4-mini",
-@@ -321,6 +323,11 @@ test("#7388: a reused Responses WebSocket connection logs both of two logical tu
+             response: {
+-              ...body.response,
++              ...preparePayload(body),
+               model: "gpt-5.4-mini",
+               stream: undefined,
+               service_tier: fast ? "priority" : undefined,
+@@ -321,6 +340,11 @@ test("#7388: a reused Responses WebSocket connection logs both of two logical tu
      assert.ok(second);
      assert.equal(first.tokens.out, 20);
      assert.equal(second.tokens.out, 40);
@@ -5365,22 +6478,83 @@ index c7985a6..6c298e7 100644
      assert.equal(first.ttft, logRequests[0].firstOutputMs);
      assert.equal(logRequests[1].firstOutputMs, null);
 diff --git a/tests/unit/responses-ws-proxy-turn-timing.test.mjs b/tests/unit/responses-ws-proxy-turn-timing.test.mjs
-index de94a9f..3ac09f0 100644
+index de94a9f605..c68764128c 100644
 --- a/tests/unit/responses-ws-proxy-turn-timing.test.mjs
 +++ b/tests/unit/responses-ws-proxy-turn-timing.test.mjs
-@@ -48,6 +48,7 @@ test("each turn on a reused connection reports its own duration and first-output
+@@ -8,6 +8,23 @@ import http from "node:http";
+ 
+ const { createResponsesWsProxy } = await import("../../scripts/dev/responses-ws-proxy.mjs");
+ 
++// The bridge sends the client's original frame text; unwrap it the same way the route does.
++function preparePayload(body) {
++  if (body && typeof body.responseCreateRaw === "string") {
++    const parsed = JSON.parse(body.responseCreateRaw);
++    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
++      for (const key of ["response", "body", "payload"]) {
++        if (parsed[key] && typeof parsed[key] === "object" && !Array.isArray(parsed[key])) {
++          return parsed[key];
++        }
++      }
++      const { type: _type, ...rest } = parsed;
++      return rest;
++    }
++  }
++  return body?.response ?? {};
++}
++
+ const FIRST_OUTPUT_MS = 150;
+ const TAIL_MS = 150;
+ const IDLE_BETWEEN_TURNS_MS = 700;
+@@ -48,9 +65,10 @@ test("each turn on a reused connection reports its own duration and first-output
            upstreamUrl: "wss://chatgpt.com/backend-api/codex/responses",
            headers: {},
            connectionId: "conn_1",
 +          leaseId: "lease_1",
            provider: "codex",
            model: "gpt-5.5",
-           response: { ...body.response, model: "gpt-5.5", stream: undefined },
+-          response: { ...body.response, model: "gpt-5.5", stream: undefined },
++          response: { ...preparePayload(body), model: "gpt-5.5", stream: undefined },
+         })
+       );
+       return;
 diff --git a/tests/unit/responses-ws-proxy.test.mjs b/tests/unit/responses-ws-proxy.test.mjs
-index 5ca168c..2fe6692 100644
+index 5ca168cc14..cad0715c90 100644
 --- a/tests/unit/responses-ws-proxy.test.mjs
 +++ b/tests/unit/responses-ws-proxy.test.mjs
-@@ -196,8 +196,8 @@ test("responses ws proxy prepares and forwards OpenAI Responses websocket events
+@@ -5,6 +5,23 @@ import { createRequire } from "node:module";
+ 
+ const { createResponsesWsProxy } = await import("../../scripts/dev/responses-ws-proxy.mjs");
+ 
++// The bridge sends the client's original frame text; unwrap it the same way the route does.
++function preparePayload(body) {
++  if (body && typeof body.responseCreateRaw === "string") {
++    const parsed = JSON.parse(body.responseCreateRaw);
++    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
++      for (const key of ["response", "body", "payload"]) {
++        if (parsed[key] && typeof parsed[key] === "object" && !Array.isArray(parsed[key])) {
++          return parsed[key];
++        }
++      }
++      const { type: _type, ...rest } = parsed;
++      return rest;
++    }
++  }
++  return body?.response ?? {};
++}
++
+ const WREQ_PROFILES = createRequire(import.meta.url)("wreq-js").getProfiles();
+ const NEWEST_CHROME_PROFILE = WREQ_PROFILES.filter((profile) => /^chrome_\d+$/.test(profile)).sort(
+   (a, b) => Number(b.slice("chrome_".length)) - Number(a.slice("chrome_".length))
+@@ -89,7 +106,7 @@ test("responses ws proxy prepares and forwards OpenAI Responses websocket events
+             proxy: "http://test-proxy:8888",
+             model: "gpt-5.5",
+             response: {
+-              ...body.response,
++              ...preparePayload(body),
+               model: "gpt-5.5",
+               stream: undefined,
+             },
+@@ -196,8 +213,8 @@ test("responses ws proxy prepares and forwards OpenAI Responses websocket events
    assert.equal(logRequest.model, "gpt-5.5");
    assert.equal(logRequest.requestedModel, "gpt-5.5");
    assert.equal(logRequest.clientRequest.model, "gpt-5.5");
@@ -5391,16 +6565,27 @@ index 5ca168c..2fe6692 100644
    assert.equal(logRequest.terminalMessage.type, "response.completed");
  
    ws.close();
-@@ -315,6 +315,8 @@ test("responses ws proxy serializes client frames while upstream prepare is pend
+@@ -315,7 +332,9 @@ test("responses ws proxy serializes client frames while upstream prepare is pend
              ok: true,
              upstreamUrl: "wss://chatgpt.com/backend-api/codex/responses",
              headers: { Authorization: "Bearer upstream-token" },
+-            response: { ...body.response, model: "gpt-5.5", stream: undefined },
 +            connectionId: "conn_1",
 +            leaseId: "lease_1",
-             response: { ...body.response, model: "gpt-5.5", stream: undefined },
++            response: { ...preparePayload(body), model: "gpt-5.5", stream: undefined },
            })
          );
-@@ -516,9 +518,10 @@ test("responses ws proxy releases the prepared per-account lease on session clos
+         return;
+@@ -453,7 +472,7 @@ test("responses ws proxy releases the prepared per-account lease on session clos
+             headers: { Authorization: "Bearer upstream-token" },
+             connectionId: "conn_lease",
+             leaseId: "lease_1",
+-            response: { ...body.response, model: "gpt-5.5", stream: undefined },
++            response: { ...preparePayload(body), model: "gpt-5.5", stream: undefined },
+           })
+         );
+         return;
+@@ -516,9 +535,10 @@ test("responses ws proxy releases the prepared per-account lease on session clos
    await close(server);
  });
  
@@ -5413,7 +6598,7 @@ index 5ca168c..2fe6692 100644
  
    const server = http.createServer(async (req, res) => {
      const url = new URL(req.url || "/", `http://${req.headers.host}`);
-@@ -531,7 +534,6 @@ test("responses ws proxy releases a replaced lease before adopting a reused-turn
+@@ -531,7 +551,6 @@ test("responses ws proxy releases a replaced lease before adopting a reused-turn
          return;
        }
        if (body.action === "prepare") {
@@ -5421,16 +6606,18 @@ index 5ca168c..2fe6692 100644
          res.writeHead(200, { "content-type": "application/json" });
          res.end(
            JSON.stringify({
-@@ -539,7 +541,7 @@ test("responses ws proxy releases a replaced lease before adopting a reused-turn
+@@ -539,8 +558,8 @@ test("responses ws proxy releases a replaced lease before adopting a reused-turn
              upstreamUrl: "wss://chatgpt.com/backend-api/codex/responses",
              headers: { Authorization: "Bearer upstream-token" },
              connectionId: "conn_lease",
 -            leaseId: `lease_${prepareCount}`,
+-            response: { ...body.response, model: "gpt-5.5", stream: undefined },
 +            leaseId: "lease_1",
-             response: { ...body.response, model: "gpt-5.5", stream: undefined },
++            response: { ...preparePayload(body), model: "gpt-5.5", stream: undefined },
            })
          );
-@@ -555,14 +557,23 @@ test("responses ws proxy releases a replaced lease before adopting a reused-turn
+         return;
+@@ -555,14 +574,23 @@ test("responses ws proxy releases a replaced lease before adopting a reused-turn
      res.end(JSON.stringify({ error: "not_found" }));
    });
  
@@ -5456,7 +6643,7 @@ index 5ca168c..2fe6692 100644
    });
    server.on("upgrade", async (req, socket, head) => {
      const handled = await proxy.handleUpgrade(req, socket, head);
-@@ -578,7 +589,10 @@ test("responses ws proxy releases a replaced lease before adopting a reused-turn
+@@ -578,7 +606,10 @@ test("responses ws proxy releases a replaced lease before adopting a reused-turn
        input: [{ role: "user", content: "first" }],
      })
    );
@@ -5468,7 +6655,7 @@ index 5ca168c..2fe6692 100644
    ws.send(
      JSON.stringify({
        type: "response.create",
-@@ -586,14 +600,20 @@ test("responses ws proxy releases a replaced lease before adopting a reused-turn
+@@ -586,14 +617,20 @@ test("responses ws proxy releases a replaced lease before adopting a reused-turn
        input: [{ role: "user", content: "second" }],
      })
    );

@@ -1,0 +1,835 @@
+From ced4b82a747f7f78d85ab698d8d0c06b54d5e5fe Mon Sep 17 00:00:00 2001
+From: OmniRoute downstream <downstream@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:11:35 +0800
+Subject: [PATCH] fix(agy): share one quota pool with Argon models
+
+Antigravity removed the dedicated Gemini 4 Argon weekly bucket: Argon models
+now report the same reset and exhaustion as the Gemini pool. Lock Argon models
+under the Gemini family, include the legacy Argon window keys when reading the
+pool, and keep Neon/Hydrogen routable.
+
+The Argon entitlement probe now treats an absent Argon group as eligible.
+Previously the missing group marked the account ineligible and appended
+`gemini-4*` / `*argon*` to excludedModels, which filtered every Gemini-4 model
+out of the credential pool ("No active credentials for provider: antigravity").
+
+Related: cheaper-inference/OmniRoute#20832
+---
+ .../services/antigravityFamilyCooldown.ts     | 16 ++---
+ open-sse/services/antigravityQuotaFamily.ts   | 68 +++++++++---------
+ open-sse/services/genericQuotaFetcher.ts      | 16 +++--
+ open-sse/services/rateLimitManager.ts         |  4 +-
+ .../services/usage/antigravityWeeklyQuota.ts  | 20 ++++--
+ src/lib/usage/availabilityRouterFilters.ts    |  4 +-
+ src/lib/usage/providerLimits.ts               | 33 +++++++--
+ ...agy-family-not-connection-cooldown.test.ts | 34 +++++++++
+ ...antigravity-family-cooldown-reader.test.ts | 11 ++-
+ .../unit/quota-cache-argon-isolation.test.ts  | 16 ++---
+ .../antigravityArgonEligibility.test.ts       | 31 +++++---
+ .../services/antigravityQuotaFamily.test.ts   | 70 +++++++++++++------
+ .../services/antigravityWeeklyQuota.test.ts   |  8 ++-
+ 13 files changed, 219 insertions(+), 112 deletions(-)
+
+diff --git a/open-sse/services/antigravityFamilyCooldown.ts b/open-sse/services/antigravityFamilyCooldown.ts
+index 7a86fc17..e290e52f 100644
+--- a/open-sse/services/antigravityFamilyCooldown.ts
++++ b/open-sse/services/antigravityFamilyCooldown.ts
+@@ -1,11 +1,12 @@
+ /**
+- * Persist Antigravity/agy quota cooldowns per model family (gemini, claude, argon)
+- * on the connection row, without cooling the whole account.
++ * Persist Antigravity/agy quota cooldowns per quota family (Gemini pool, Claude)
++ * on the connection row, without cooling the whole account. Argon models use the
++ * Gemini pool, so an Argon exhaustion writes the Gemini key.
+  */
+ import { lockModel } from "./accountFallback.ts";
+ import {
+   type AntigravityQuotaFamily,
+-  getAntigravityQuotaFamily,
++  getAntigravityLockFamily,
+   isAntigravityQuotaProvider,
+ } from "./antigravityQuotaFamily.ts";
+ 
+@@ -46,7 +47,7 @@ export async function persistAntigravityFamilyCooldown(params: {
+   rateLimitedUntil: string;
+ }): Promise<JsonRecord | null> {
+   if (!params.model.trim()) return null;
+-  const family = getAntigravityQuotaFamily(params.model);
++  const family = getAntigravityLockFamily(params.model);
+   if (family === "other") return null;
+ 
+   const { getProviderConnectionById, updateProviderConnection } =
+@@ -108,10 +109,9 @@ export async function persistAntigravityPreflightFamilyLock(params: {
+ }
+ 
+ /** Read the saved deadline without installing any process-local model locks. */
+-// Accept every family persistAntigravityFamilyCooldown() can write, not just the
+-// gemini/claude pair this reader's sibling loop happens to rehydrate. argon is a
+-// real bucket (gemini-4*), so narrowing the parameter here made the reader
+-// disagree with both the writer and its callers.
++// Accept every family key a previous build could write, including the legacy
++// `argon` key. New writes go to `gemini` (Argon shares that pool), but saved
++// argon deadlines still describe the same exhausted pool and are rehydrated.
+ export function getAntigravityFamilyCooldownUntil(
+   providerSpecificData: unknown,
+   family: AntigravityQuotaFamily,
+diff --git a/open-sse/services/antigravityQuotaFamily.ts b/open-sse/services/antigravityQuotaFamily.ts
+index 04fc19bc..27a9289e 100644
+--- a/open-sse/services/antigravityQuotaFamily.ts
++++ b/open-sse/services/antigravityQuotaFamily.ts
+@@ -9,8 +9,12 @@ function normalizeModelId(model: string | null | undefined): string {
+ }
+ 
+ /**
+- * Classify Antigravity models by the quota bucket Google Cloud Code/Antigravity
+- * appears to enforce. This is intentionally conservative:
++ * Display grouping for Antigravity models. Upstream folded the dedicated Argon
++ * weekly bucket into the shared Gemini pool, so Argon model names are still
++ * labelled for the quota page while their locks and windows follow Gemini
++ * through getAntigravityLockFamily().
++ *
++ * - gemini-4-argon* / *argon* variants belong to the former Argon group.
+  * - gemini-* / google/gemini-* variants share the Gemini family quota.
+  * - claude-* and legacy cloud-* aliases are treated as the Claude/Cloud family.
+  * - unknown models remain exact-model scoped for compatibility.
+@@ -22,12 +26,7 @@ export function getAntigravityQuotaFamily(
+   const slashIndex = normalized.indexOf("/");
+   const bare = slashIndex >= 0 ? normalized.slice(slashIndex + 1) : normalized;
+ 
+-  if (
+-    bare === "argon_weekly" ||
+-    bare === "gemini_4_argon_weekly" ||
+-    bare.includes("argon") ||
+-    bare.startsWith("gemini-4")
+-  ) {
++  if (bare.includes("argon")) {
+     return "argon";
+   }
+   if (bare.startsWith("gemini-") || bare.includes("/gemini-") || bare.includes("gemini")) {
+@@ -45,13 +44,27 @@ export function getAntigravityQuotaFamily(
+   return "other";
+ }
+ 
++/**
++ * Quota family whose lockout and saved cooldown apply to this model.
++ *
++ * Antigravity no longer publishes a separate Argon quota: Argon models draw
++ * from the same Gemini pool (same reset, same exhaustion signal), so a Gemini
++ * family lock must also cover Argon and the reverse. Claude keeps its own pool.
++ */
++export function getAntigravityLockFamily(
++  model: string | null | undefined
++): AntigravityQuotaFamily {
++  const family = getAntigravityQuotaFamily(model);
++  return family === "argon" ? "gemini" : family;
++}
++
+ export function getQuotaScopedModelForProvider(
+   provider: string | null | undefined,
+   model: string | null | undefined
+ ): string | null {
+   if (!model) return null;
+   if (provider !== "antigravity" && provider !== "agy") return model;
+-  const family = getAntigravityQuotaFamily(model);
++  const family = getAntigravityLockFamily(model);
+   return family === "other" ? model : `family:${family}`;
+ }
+ 
+@@ -60,7 +73,7 @@ export function getQuotaScopeLabelForProvider(
+   model: string | null | undefined
+ ): string {
+   if (provider !== "antigravity" && provider !== "agy") return "model";
+-  return getAntigravityQuotaFamily(model) === "other" ? "model" : "family";
++  return getAntigravityLockFamily(model) === "other" ? "model" : "family";
+ }
+ 
+ export function getQuotaFetchScope(
+@@ -81,11 +94,7 @@ export function quotaWindowNamesForScope(
+ ): string[] {
+   if (!scope?.requestedModel || !isAntigravityQuotaProvider(scope.provider)) return names;
+   const scoped = selectAntigravityQuotaWindowNames(names, scope.requestedModel);
+-  if (scoped.length > 0) return scoped;
+-  // Argon has its own pool: a window set with neither Argon nor Gemini buckets says nothing
+-  // about it, so scan none (fail open). Gemini and Claude keep the shipped all-windows fallback.
+-  if (getAntigravityQuotaFamily(scope.requestedModel) === "argon") return [];
+-  return names;
++  return scoped.length > 0 ? scoped : names;
+ }
+ 
+ /**
+@@ -124,34 +133,26 @@ export function remainingPercentFromQuotaWindows(
+ }
+ 
+ const FAMILY_AGGREGATE_WINDOWS: Record<AntigravityQuotaFamily, string[]> = {
+-  gemini: ["gemini_session", "gemini_weekly"],
++  // Argon's legacy weekly window keys are still accepted: they are the same
++  // Gemini pool, so an installed build must not miss an exhausted Argon window.
++  gemini: ["gemini_session", "gemini_weekly", "gemini_4_argon_weekly", "argon_weekly"],
+   claude: ["claude_gpt_session", "claude_gpt_weekly"],
+-  argon: ["gemini_4_argon_weekly", "argon_weekly"],
++  argon: [],
+   other: [],
+ };
+ 
+ /**
+- * Argon with no dedicated Argon window (e.g. Ultra plans) draws from the Gemini pool:
+- * prefer the Gemini aggregates, then any Gemini-family window.
+- */
+-function argonFallbackWindowNames(quotaNames: string[]): string[] {
+-  const geminiAggregates = FAMILY_AGGREGATE_WINDOWS.gemini.filter((key) =>
+-    quotaNames.includes(key)
+-  );
+-  if (geminiAggregates.length > 0) return geminiAggregates;
+-  return quotaNames.filter((windowName) => getAntigravityQuotaFamily(windowName) === "gemini");
+-}
+-
+-/**
+- * Windows that belong to the requested Antigravity family. Claude weekly must
+- * not ride along on a Gemini request (and the reverse).
++ * Windows that belong to the requested Antigravity quota pool. Claude weekly
++ * must not ride along on a Gemini-pool request (and the reverse). Argon model
++ * names resolve to the Gemini pool because upstream no longer bills Argon
++ * separately.
+  */
+ export function selectAntigravityQuotaWindowNames(
+   quotaNames: string[],
+   requestedModel: string | null | undefined
+ ): string[] {
+   if (!requestedModel) return quotaNames;
+-  const requestedFamily = getAntigravityQuotaFamily(requestedModel);
++  const requestedFamily = getAntigravityLockFamily(requestedModel);
+   const cleanRequestedModel = requestedModel.replace(/^(antigravity|agy)\//, "");
+   const bareModel = cleanRequestedModel.includes("/")
+     ? cleanRequestedModel.slice(cleanRequestedModel.lastIndexOf("/") + 1)
+@@ -190,9 +191,8 @@ export function selectAntigravityQuotaWindowNames(
+   const aggregateWindows = familyAggregates.filter((key) => quotaNames.includes(key));
+   const scoped = [...exactWindows, ...aggregateWindows];
+   if (scoped.length > 0) return scoped;
+-  if (requestedFamily === "argon") return argonFallbackWindowNames(quotaNames);
+ 
+   return quotaNames.filter(
+-    (windowName) => getAntigravityQuotaFamily(windowName) === requestedFamily
++    (windowName) => getAntigravityLockFamily(windowName) === requestedFamily
+   );
+ }
+diff --git a/open-sse/services/genericQuotaFetcher.ts b/open-sse/services/genericQuotaFetcher.ts
+index 460355b4..56676272 100644
+--- a/open-sse/services/genericQuotaFetcher.ts
++++ b/open-sse/services/genericQuotaFetcher.ts
+@@ -29,7 +29,7 @@ import {
+   type QuotaFetcher,
+   type QuotaInfo,
+ } from "./quotaPreflight.ts";
+-import { getAntigravityQuotaFamily, getQuotaFetchScope } from "./antigravityQuotaFamily.ts";
++import { getAntigravityLockFamily, getQuotaFetchScope } from "./antigravityQuotaFamily.ts";
+ import { boundedMap } from "../../src/lib/quota/boundedMap.ts";
+ 
+ type UsageFetcher = (
+@@ -309,7 +309,7 @@ export function convertUsageToQuotaInfo(
+ 
+   const requestedFamily =
+     isAntigravityProvider(context.provider) && context.requestedModel
+-      ? getAntigravityQuotaFamily(context.requestedModel)
++      ? getAntigravityLockFamily(context.requestedModel)
+       : null;
+   const providerScopedWindows =
+     requestedFamily === "gemini" || requestedFamily === "claude"
+@@ -318,7 +318,7 @@ export function convertUsageToQuotaInfo(
+             if (key.endsWith("_weekly")) {
+               return antigravityWeeklyWindowMatchesFamily(key, requestedFamily);
+             }
+-            return getAntigravityQuotaFamily(key) === requestedFamily;
++            return getAntigravityLockFamily(key) === requestedFamily;
+           })
+         )
+       : windows;
+@@ -362,7 +362,11 @@ function isAntigravityProvider(provider: string | null | undefined): boolean {
+ 
+ function antigravityWeeklyWindowMatchesFamily(key: string, family: "gemini" | "claude"): boolean {
+   if (!key.endsWith("_weekly")) return false;
+-  return family === "gemini" ? key === "gemini_weekly" : key === "claude_gpt_weekly";
++  // Argon's dedicated weekly bucket was folded into the Gemini pool; keep
++  // honouring the legacy key names until upstream stops reporting them.
++  return family === "gemini"
++    ? key === "gemini_weekly" || key === "gemini_4_argon_weekly" || key === "argon_weekly"
++    : key === "claude_gpt_weekly";
+ }
+ 
+ const TIME_WINDOW_KEYS = new Set([
+@@ -385,7 +389,7 @@ function normalizeQuotaWindows(
+   const normalized: Record<string, { percentUsed: number; resetAt: string | null }> = {};
+   const requestedFamily =
+     isAntigravityProvider(context.provider) && context.requestedModel
+-      ? getAntigravityQuotaFamily(context.requestedModel)
++      ? getAntigravityLockFamily(context.requestedModel)
+       : null;
+ 
+   // Explicit time windows (canonical and legacy aliases).
+@@ -409,7 +413,7 @@ function normalizeQuotaWindows(
+       !TIME_WINDOW_KEYS.has(key) &&
+       (requestedFamily === null ||
+         requestedFamily === "other" ||
+-        getAntigravityQuotaFamily(key) === requestedFamily)
++        getAntigravityLockFamily(key) === requestedFamily)
+   );
+   if (modelWindows.length > 0 && !normalized.window5h) {
+     const worst = modelWindows.reduce((a, b) => (a[1].percentUsed > b[1].percentUsed ? a : b));
+diff --git a/open-sse/services/rateLimitManager.ts b/open-sse/services/rateLimitManager.ts
+index 4db0c3a4..92a41d7e 100644
+--- a/open-sse/services/rateLimitManager.ts
++++ b/open-sse/services/rateLimitManager.ts
+@@ -19,7 +19,7 @@ import {
+   type RequestCap,
+   type RequestCapSettings,
+ } from "./rateLimitManager/requestCap.ts";
+-import { getAntigravityQuotaFamily } from "./antigravityQuotaFamily.ts";
++import { getAntigravityLockFamily } from "./antigravityQuotaFamily.ts";
+ import { getCodexRateLimitKey } from "../executors/codex.ts";
+ import { awaitProviderDefaultSlot, setProviderQuotaOverrides } from "./providerDefaultRateLimit.ts";
+ import {
+@@ -564,7 +564,7 @@ function getLimiterKey(provider, connectionId, model = null) {
+     return `${provider}:${getCodexRateLimitKey(connectionId, model)}`;
+   }
+   if ((provider === "antigravity" || provider === "agy") && model) {
+-    const family = getAntigravityQuotaFamily(model);
++    const family = getAntigravityLockFamily(model);
+     const scope = family === "other" ? model : family;
+     return `${provider}:${connectionId}:${scope}`;
+   }
+diff --git a/open-sse/services/usage/antigravityWeeklyQuota.ts b/open-sse/services/usage/antigravityWeeklyQuota.ts
+index 07081b03..61a9c7f0 100644
+--- a/open-sse/services/usage/antigravityWeeklyQuota.ts
++++ b/open-sse/services/usage/antigravityWeeklyQuota.ts
+@@ -152,8 +152,16 @@ function normalizeGroup(
+ }
+ 
+ /**
+- * Determine whether the upstream `retrieveUserQuotaSummary` payload indicates Argon
+- * ("Gemini 4 Argon" / `gemini-argon-wtu-weekly`) entitlement.
++ * Determine whether the upstream `retrieveUserQuotaSummary` payload still gates
++ * Argon models behind a dedicated group ("Gemini 4 Argon" /
++ * `gemini-argon-wtu-weekly`).
++ *
++ * Upstream removed that group when it folded Argon into the shared Gemini pool,
++ * so an account whose summary has no Argon group is eligible for every model the
++ * pool serves. Treating the absence as "not entitled" added `gemini-4*` /
++ * `*argon*` to `excludedModels` and made the whole Gemini-4 set unroutable
++ * ("No active credentials for provider: antigravity"). A present but disabled
++ * group still means the account lacks Argon models.
+  *
+  * Returns `undefined` when `summaryData` is null/invalid or `groups[]` is empty so
+  * transient network failures never mark an account ineligible.
+@@ -173,16 +181,16 @@ export function detectAntigravityArgonEligibility(
+     const normalized = normalizeGroup(group.displayName, group.groupId ?? group.id, buckets);
+     if (normalized?.id !== "gemini_4_argon") continue;
+ 
+-    const hasEnabledBucket =
++    return (
+       buckets.length === 0 ||
+       buckets.some((rawBucket) => {
+         if (!rawBucket || typeof rawBucket !== "object") return false;
+         return toRecord(rawBucket).disabled !== true;
+-      });
+-    if (hasEnabledBucket) return true;
++      })
++    );
+   }
+ 
+-  return false;
++  return true;
+ }
+ 
+ /** Map a summary bucket into a supported quota window. */
+diff --git a/src/lib/usage/availabilityRouterFilters.ts b/src/lib/usage/availabilityRouterFilters.ts
+index cb7eed6e..60951602 100644
+--- a/src/lib/usage/availabilityRouterFilters.ts
++++ b/src/lib/usage/availabilityRouterFilters.ts
+@@ -11,7 +11,7 @@ import {
+ } from "@omniroute/open-sse/services/alibabaFreeTier.ts";
+ import { getAntigravityFamilyCooldownUntil } from "@omniroute/open-sse/services/antigravityFamilyCooldown.ts";
+ import {
+-  getAntigravityQuotaFamily,
++  getAntigravityLockFamily,
+   isAntigravityQuotaProvider,
+ } from "@omniroute/open-sse/services/antigravityQuotaFamily.ts";
+ import { CODEX_SPARK_MODEL_ID } from "@omniroute/open-sse/config/codexQuotaScopes.ts";
+@@ -49,7 +49,7 @@ export function savedRouterBlockers(
+   if (isAntigravityQuotaProvider(connection.provider) && model) {
+     const until = getAntigravityFamilyCooldownUntil(
+       connection.providerSpecificData,
+-      getAntigravityQuotaFamily(model)
++      getAntigravityLockFamily(model)
+     );
+     if (until !== null)
+       blockers.push(timedBlocker(model, new Date(until).toISOString(), "modelLockout"));
+diff --git a/src/lib/usage/providerLimits.ts b/src/lib/usage/providerLimits.ts
+index c7474ec0..73e89855 100644
+--- a/src/lib/usage/providerLimits.ts
++++ b/src/lib/usage/providerLimits.ts
+@@ -722,7 +722,24 @@ async function syncClaudeExtraUsageStateIfNeeded(
+   };
+ }
+ 
+-const AUTO_MANAGED_ARGON_EXCLUSION_PATTERNS = ["gemini-4*", "*argon*"] as const;
++/**
++ * Auto-managed exclusions for accounts without Argon entitlement. Neon and
++ * Hydrogen ride the shared Gemini pool, so only Argon models are excluded.
++ */
++const AUTO_MANAGED_ARGON_EXCLUSION_PATTERNS = ["*argon*"] as const;
++
++/**
++ * Older builds excluded every `gemini-4*` model when the account was deemed
++ * Argon-ineligible. Those Neon/Hydrogen exclusions outlived the entitlement
++ * signal and blocked the shared Gemini pool, so a refresh drops them.
++ */
++const LEGACY_AUTO_MANAGED_ARGON_EXCLUSION_PATTERNS: Readonly<Record<string, true>> = {
++  "gemini-4*": true,
++};
++const AUTO_MANAGED_ARGON_EXCLUSION_SET: Readonly<Record<string, true>> = {
++  "gemini-4*": true,
++  "*argon*": true,
++};
+ 
+ /** Ineligible: flag the account and append the auto-managed Argon exclusions (keeps operator ones). */
+ function markArgonIneligible(
+@@ -738,11 +755,14 @@ function markArgonIneligible(
+   const existing = Array.isArray(psd.excludedModels)
+     ? psd.excludedModels.filter((m): m is string => typeof m === "string")
+     : [];
++  const kept = existing.filter(
++    (pattern) => LEGACY_AUTO_MANAGED_ARGON_EXCLUSION_PATTERNS[pattern] !== true
++  );
+   const missing = AUTO_MANAGED_ARGON_EXCLUSION_PATTERNS.filter(
+-    (pattern) => !existing.includes(pattern)
++    (pattern) => !kept.includes(pattern)
+   );
+-  if (missing.length > 0) {
+-    nextPsd.excludedModels = [...existing, ...missing];
++  if (missing.length > 0 || kept.length !== existing.length) {
++    nextPsd.excludedModels = [...kept, ...missing];
+     changed = true;
+   }
+   return changed;
+@@ -760,8 +780,9 @@ function markArgonEligible(
+   }
+ 
+   if (!Array.isArray(psd.excludedModels)) return changed;
+-  const autoSet = new Set<string>(AUTO_MANAGED_ARGON_EXCLUSION_PATTERNS);
+-  const filtered = psd.excludedModels.filter((m) => typeof m !== "string" || !autoSet.has(m));
++  const filtered = psd.excludedModels.filter(
++    (m) => typeof m !== "string" || AUTO_MANAGED_ARGON_EXCLUSION_SET[m] !== true
++  );
+   if (filtered.length !== psd.excludedModels.length) {
+     nextPsd.excludedModels = filtered;
+     changed = true;
+diff --git a/tests/unit/agy-family-not-connection-cooldown.test.ts b/tests/unit/agy-family-not-connection-cooldown.test.ts
+index 9c4499e8..a4700140 100644
+--- a/tests/unit/agy-family-not-connection-cooldown.test.ts
++++ b/tests/unit/agy-family-not-connection-cooldown.test.ts
+@@ -130,6 +130,40 @@ test("markConnectionQuotaExhausted with a Gemini model locks the family, not the
+   assert.equal(fallback.isModelLocked("agy", connId, "claude-opus-4-6-thinking"), false);
+ });
+ 
++test("Neon quota exhaustion locks the shared Gemini pool, including Argon, even after rehydration", async () => {
++  fallback.clearAllModelLockouts();
++  const conn = await providersDb.createProviderConnection({
++    provider: "agy",
++    authType: "oauth",
++    name: "agy-neon-argon-isolation",
++  });
++  assert.ok(conn && typeof conn.id === "string");
++  const connId = conn.id;
++  // Keep DB-dependent imports after this test file initializes its isolated DATA_DIR.
++  const { persistAntigravityPreflightFamilyLock, rehydrateAntigravityFamilyLocks } = await import(
++    "../../open-sse/services/antigravityFamilyCooldown.ts"
++  );
++  await persistAntigravityPreflightFamilyLock({
++    provider: "agy",
++    connectionId: connId,
++    model: "gemini-4-neon-high",
++    unavailableUntil: new Date(Date.now() + 60_000).toISOString(),
++  });
++
++  fallback.clearAllModelLockouts();
++  const fresh = await providersDb.getProviderConnectionById(connId);
++  const psd = fresh?.providerSpecificData;
++  assert.ok(psd && typeof psd === "object" && !Array.isArray(psd));
++  rehydrateAntigravityFamilyLocks("agy", connId, psd);
++  for (const provider of ["agy", "antigravity"]) {
++    assert.equal(fallback.isModelLocked(provider, connId, "gemini-4-argon-medium"), true);
++    assert.equal(fallback.isModelLocked(provider, connId, "gemini-4-neon-high"), true);
++    assert.equal(fallback.isModelLocked(provider, connId, "gemini-4-hydrogen-sonar"), true);
++    assert.equal(fallback.isModelLocked(provider, connId, "gemini-3.8-flash-high"), true);
++  }
++  assert.equal(providersDb.isConnectionRateLimited(connId), false);
++});
++
+ test("Antigravity RPM 429 stays exact-model and does not persist a family cooldown", async () => {
+   fallback.clearAllModelLockouts();
+   const auth = await import("../../src/sse/services/auth.ts");
+diff --git a/tests/unit/antigravity-family-cooldown-reader.test.ts b/tests/unit/antigravity-family-cooldown-reader.test.ts
+index c03cf2b0..c545ad8a 100644
+--- a/tests/unit/antigravity-family-cooldown-reader.test.ts
++++ b/tests/unit/antigravity-family-cooldown-reader.test.ts
+@@ -83,9 +83,8 @@ test("saved family reader preserves the lock sets and deadlines of hydration", (
+   }
+ });
+ 
+-// argon is a real bucket (gemini-4* / gemini_4_argon_weekly), and
+-// persistAntigravityFamilyCooldown writes it, so the reader has to return it.
+-// Before the parameter type was widened this case could not even be expressed.
++// The raw reader still exposes every key a previous build could write, including
++// the legacy `argon` bucket. Rehydration maps it onto the shared Gemini pool.
+ test("saved family reader returns an argon deadline without leaking it to other families", (t) => {
+   const now = Date.parse("2099-01-01T00:00:00Z");
+   t.mock.method(Date, "now", () => now);
+@@ -121,7 +120,7 @@ test("saved family reader returns an argon deadline without leaking it to other
+ });
+ 
+ for (const provider of ["agy", "antigravity"]) {
+-  test(`${provider} restores only the saved Argon family for both aliases`, (t) => {
++  test(`${provider} restores the shared Gemini pool from a saved Argon deadline for both aliases`, (t) => {
+     const now = Date.parse("2099-01-01T00:00:00Z");
+     const until = now + 600_000;
+     t.mock.method(Date, "now", () => now);
+@@ -145,12 +144,12 @@ for (const provider of ["agy", "antigravity"]) {
+         ["agy", "antigravity"].map((alias) => ({
+           provider: alias,
+           connectionId: "argon-restart",
+-          model: "family:argon",
++          model: "family:gemini",
+           reason: "quota_exhausted",
+           until,
+           remainingMs: until - now,
+         })),
+-        "restore exactly the Argon family, not Gemini or Claude, with the saved deadline"
++        "Argon shares the Gemini pool, so its saved deadline restores that pool's lock"
+       );
+       assert.deepEqual(psd, { antigravityFamilyRateLimitedUntil: { argon: value } });
+     }
+diff --git a/tests/unit/quota-cache-argon-isolation.test.ts b/tests/unit/quota-cache-argon-isolation.test.ts
+index 087c5357..fa064a94 100644
+--- a/tests/unit/quota-cache-argon-isolation.test.ts
++++ b/tests/unit/quota-cache-argon-isolation.test.ts
+@@ -6,7 +6,7 @@ import {
+   __clearForTests,
+ } from "../../src/domain/quotaCache.ts";
+ 
+-test("Argon weekly exhaustion isolates gemini-4-argon without blocking gemini-3.8-flash", () => {
++test("Argon weekly exhaustion blocks the whole Gemini pool, including gemini-3.8-flash", () => {
+   __clearForTests();
+   const connectionId = "conn_argon_exhausted";
+   const futureReset = new Date(Date.now() + 86400000).toISOString();
+@@ -46,21 +46,21 @@ test("Argon weekly exhaustion isolates gemini-4-argon without blocking gemini-3.
+   assert.equal(
+     argonExhausted,
+     true,
+-    "gemini-4-argon must be exhausted when gemini_4_argon_weekly is 0%"
++    "gemini-4-argon must be exhausted when the shared gemini_4_argon_weekly key is 0%"
+   );
+   assert.equal(
+     argonHighExhausted,
+     true,
+-    "gemini-4-argon-high must be exhausted when gemini_4_argon_weekly is 0%"
++    "gemini-4-argon-high must be exhausted when the shared gemini_4_argon_weekly key is 0%"
+   );
+   assert.equal(
+     flashExhausted,
+-    false,
+-    "gemini-3.8-flash must not be blocked by Argon weekly exhaustion"
++    true,
++    "gemini-3.8-flash shares the same pool, so a legacy Argon weekly exhaustion blocks it too"
+   );
+ });
+ 
+-test("Argon requests ignore exhausted gemini_weekly when gemini_4_argon_weekly is available", () => {
++test("Argon requests share exhausted gemini_weekly even when gemini_4_argon_weekly reports headroom", () => {
+   __clearForTests();
+   const connectionId = "conn_argon_healthy_gemini_zero";
+   const futureReset = new Date(Date.now() + 86400000).toISOString();
+@@ -85,8 +85,8 @@ test("Argon requests ignore exhausted gemini_weekly when gemini_4_argon_weekly i
+ 
+   assert.equal(
+     argonExhausted,
+-    false,
+-    "Argon must remain available when gemini_4_argon_weekly is 80% even if gemini_weekly is 0%"
++    true,
++    "Argon must follow the shared gemini_weekly pool, so 0% there means exhausted"
+   );
+ });
+ 
+diff --git a/tests/unit/services/antigravityArgonEligibility.test.ts b/tests/unit/services/antigravityArgonEligibility.test.ts
+index 3ef28709..a18b9370 100644
+--- a/tests/unit/services/antigravityArgonEligibility.test.ts
++++ b/tests/unit/services/antigravityArgonEligibility.test.ts
+@@ -32,7 +32,7 @@ test("applyAntigravityArgonEligibilityToPsd: when hasArgon is false on empty psd
+ 
+   assert.equal(result.changed, true);
+   assert.equal(result.nextPsd.hasArgon, false);
+-  assert.deepEqual(result.nextPsd.excludedModels, ["gemini-4*", "*argon*"]);
++  assert.deepEqual(result.nextPsd.excludedModels, ["*argon*"]);
+ });
+ 
+ test("applyAntigravityArgonEligibilityToPsd: when hasArgon is false preserves existing operator exclusions", () => {
+@@ -43,24 +43,30 @@ test("applyAntigravityArgonEligibilityToPsd: when hasArgon is false preserves ex
+ 
+   assert.equal(result.changed, true);
+   assert.equal(result.nextPsd.hasArgon, false);
+-  assert.deepEqual(result.nextPsd.excludedModels, [
+-    "claude-3-haiku*",
+-    "gpt-4*",
+-    "gemini-4*",
+-    "*argon*",
+-  ]);
++  assert.deepEqual(result.nextPsd.excludedModels, ["claude-3-haiku*", "gpt-4*", "*argon*"]);
+ });
+ 
+-test("applyAntigravityArgonEligibilityToPsd: when hasArgon is false is idempotent", () => {
++test("applyAntigravityArgonEligibilityToPsd: when hasArgon is false drops the stale gemini-4* exclusion", () => {
+   const psd = {
+     hasArgon: false,
+     excludedModels: ["claude-3-haiku*", "gemini-4*", "*argon*"],
+   };
+   const result = applyAntigravityArgonEligibilityToPsd(psd, false);
+ 
+-  assert.equal(result.changed, false);
++  assert.equal(result.changed, true);
+   assert.equal(result.nextPsd.hasArgon, false);
+-  assert.deepEqual(result.nextPsd.excludedModels, ["claude-3-haiku*", "gemini-4*", "*argon*"]);
++  assert.deepEqual(result.nextPsd.excludedModels, ["claude-3-haiku*", "*argon*"]);
++});
++
++test("applyAntigravityArgonEligibilityToPsd: ineligible output is idempotent after the legacy cleanup", () => {
++  const psd = {
++    hasArgon: false,
++    excludedModels: ["claude-3-haiku*", "*argon*"],
++  };
++  const result = applyAntigravityArgonEligibilityToPsd(psd, false);
++
++  assert.equal(result.changed, false);
++  assert.deepEqual(result.nextPsd.excludedModels, ["claude-3-haiku*", "*argon*"]);
+ });
+ 
+ test("applyAntigravityArgonEligibilityToPsd: when hasArgon is true strips auto-managed patterns", () => {
+@@ -131,6 +137,11 @@ test("isModelExcludedByConnection: integrates correctly with applyAntigravityArg
+     true
+   );
+ 
++  // Neon/Hydrogen ride the shared Gemini pool; an Argon-ineligible account must
++  // still be able to route them.
++  assert.equal(isModelExcludedByConnection("gemini-4-neon-high", ineligiblePsd), false);
++  assert.equal(isModelExcludedByConnection("gemini-4-hydrogen-sonar", ineligiblePsd), false);
++
+   assert.equal(isModelExcludedByConnection("gemini-3.8-flash", ineligiblePsd), false);
+   assert.equal(isModelExcludedByConnection("gemini-2.5-pro", ineligiblePsd), false);
+ 
+diff --git a/tests/unit/services/antigravityQuotaFamily.test.ts b/tests/unit/services/antigravityQuotaFamily.test.ts
+index 82fecbbf..d081e818 100644
+--- a/tests/unit/services/antigravityQuotaFamily.test.ts
++++ b/tests/unit/services/antigravityQuotaFamily.test.ts
+@@ -1,13 +1,19 @@
+ import test from "node:test";
+ import assert from "node:assert/strict";
+ import {
++  finitePercentUsed,
++  getAntigravityLockFamily,
+   getAntigravityQuotaFamily,
++  getQuotaFetchScope,
++  getQuotaScopeLabelForProvider,
++  getQuotaScopedModelForProvider,
++  isAntigravityQuotaProvider,
+   selectAntigravityQuotaWindowNames,
+   quotaWindowNamesForScope,
+   remainingPercentFromQuotaWindows,
+ } from "../../../open-sse/services/antigravityQuotaFamily.ts";
+ 
+-test("getAntigravityQuotaFamily classifies Argon models and weekly window keys as argon", () => {
++test("getAntigravityQuotaFamily keeps the display label while the lock family follows the shared Gemini pool", () => {
+   assert.equal(getAntigravityQuotaFamily("gemini-4-argon"), "argon");
+   assert.equal(getAntigravityQuotaFamily("antigravity/gemini-4-argon-high"), "argon");
+   assert.equal(getAntigravityQuotaFamily("agy/gemini-4-argon-medium"), "argon");
+@@ -17,9 +23,29 @@ test("getAntigravityQuotaFamily classifies Argon models and weekly window keys a
+   assert.equal(getAntigravityQuotaFamily("gemini_weekly"), "gemini");
+   assert.equal(getAntigravityQuotaFamily("claude-opus-4-6-thinking"), "claude");
+   assert.equal(getAntigravityQuotaFamily("claude-sonnet-4-5"), "claude");
++
++  assert.equal(getAntigravityLockFamily("gemini-4-argon-high"), "gemini");
++  assert.equal(getAntigravityLockFamily("gemini_4_argon_weekly"), "gemini");
++  assert.equal(getAntigravityLockFamily("gemini-3.8-flash"), "gemini");
++  assert.equal(getAntigravityLockFamily("claude-sonnet-4-5"), "claude");
++  assert.equal(getAntigravityLockFamily("custom-model"), "other");
++});
++
++test("an exhausted Gemini pool blocks Neon, Hydrogen and Argon alike", () => {
++  const windows = {
++    gemini_session: { percentUsed: 1 },
++    gemini_weekly: { percentUsed: 0.3 },
++    gemini_4_argon_weekly: { percentUsed: 0 },
++  };
++  const remainingFor = (requestedModel: string) =>
++    remainingPercentFromQuotaWindows(windows, { provider: "agy", requestedModel });
++
++  assert.equal(remainingFor("agy/gemini-4-neon-high"), 0);
++  assert.equal(remainingFor("agy/gemini-4-hydrogen-sonar"), 0);
++  assert.equal(remainingFor("agy/gemini-4-argon-medium"), 0);
+ });
+ 
+-test("selectAntigravityQuotaWindowNames includes gemini_4_argon_weekly and argon_weekly for Argon requests", () => {
++test("selectAntigravityQuotaWindowNames gives Argon requests the shared Gemini windows, including legacy Argon keys", () => {
+   const quotaNames = [
+     "gemini-3.8-flash",
+     "gemini_weekly",
+@@ -29,16 +55,17 @@ test("selectAntigravityQuotaWindowNames includes gemini_4_argon_weekly and argon
+   ];
+ 
+   assert.deepEqual(selectAntigravityQuotaWindowNames(quotaNames, "gemini-4-argon"), [
++    "gemini_weekly",
+     "gemini_4_argon_weekly",
+     "argon_weekly",
+   ]);
+   assert.deepEqual(
+     selectAntigravityQuotaWindowNames(quotaNames, "antigravity/gemini-4-argon-high"),
+-    ["gemini_4_argon_weekly", "argon_weekly"]
++    ["gemini_weekly", "gemini_4_argon_weekly", "argon_weekly"]
+   );
+ });
+ 
+-test("selectAntigravityQuotaWindowNames falls back to gemini_* buckets for Argon when dedicated Argon windows are absent (Ultra plan)", () => {
++test("selectAntigravityQuotaWindowNames uses the Gemini aggregates for Argon when dedicated Argon windows are absent", () => {
+   const quotaNames = ["gemini-3.8-flash", "gemini_weekly", "gemini_session", "claude_gpt_weekly"];
+ 
+   assert.deepEqual(selectAntigravityQuotaWindowNames(quotaNames, "gemini-4-argon"), [
+@@ -58,7 +85,7 @@ test("selectAntigravityQuotaWindowNames falls back to gemini_* buckets for Argon
+   );
+ });
+ 
+-test("selectAntigravityQuotaWindowNames returns empty array for Argon when both Argon and Gemini windows are absent", () => {
++test("selectAntigravityQuotaWindowNames returns empty for a Gemini-pool model with only Claude windows, and quotaWindowNamesForScope keeps the all-windows fallback", () => {
+   const quotaNames = ["claude_gpt_weekly", "claude_gpt_session"];
+ 
+   assert.deepEqual(selectAntigravityQuotaWindowNames(quotaNames, "gemini-4-argon"), []);
+@@ -67,11 +94,11 @@ test("selectAntigravityQuotaWindowNames returns empty array for Argon when both
+       provider: "antigravity",
+       requestedModel: "antigravity/gemini-4-argon",
+     }),
+-    []
++    quotaNames
+   );
+ });
+ 
+-test("selectAntigravityQuotaWindowNames isolates Gemini and Claude requests from gemini_4_argon_weekly", () => {
++test("Gemini-pool requests include legacy Argon weekly keys while Claude stays isolated", () => {
+   const quotaNames = [
+     "gemini-3.8-flash-tiered",
+     "gemini_weekly",
+@@ -83,13 +110,15 @@ test("selectAntigravityQuotaWindowNames isolates Gemini and Claude requests from
+   assert.deepEqual(selectAntigravityQuotaWindowNames(quotaNames, "antigravity/gemini-3.8-flash"), [
+     "gemini-3.8-flash-tiered",
+     "gemini_weekly",
++    "gemini_4_argon_weekly",
++    "argon_weekly",
+   ]);
+   assert.deepEqual(selectAntigravityQuotaWindowNames(quotaNames, "antigravity/claude-sonnet-4-5"), [
+     "claude_gpt_weekly",
+   ]);
+ });
+ 
+-test("remainingPercentFromQuotaWindows computes Argon remaining percent from gemini_4_argon_weekly", () => {
++test("remainingPercentFromQuotaWindows reads Argon from the shared Gemini pool, not the legacy Argon bucket alone", () => {
+   const rawWindows = {
+     gemini_weekly: { percentUsed: 1 },
+     gemini_4_argon_weekly: { percentUsed: 0.25 },
+@@ -100,22 +129,14 @@ test("remainingPercentFromQuotaWindows computes Argon remaining percent from gem
+       provider: "antigravity",
+       requestedModel: "antigravity/gemini-4-argon",
+     }),
+-    75
++    0
+   );
+ });
+ 
+-test("quota scoping and helpers handle non-Antigravity providers and other models", async () => {
+-  const {
+-    getQuotaScopedModelForProvider,
+-    getQuotaScopeLabelForProvider,
+-    getQuotaFetchScope,
+-    isAntigravityQuotaProvider,
+-    finitePercentUsed,
+-  } = await import("../../../open-sse/services/antigravityQuotaFamily.ts");
+-
++test("quota scoping and helpers handle non-Antigravity providers and other models", () => {
+   assert.equal(getQuotaScopedModelForProvider("antigravity", null), null);
+   assert.equal(getQuotaScopedModelForProvider("openai", "gpt-4"), "gpt-4");
+-  assert.equal(getQuotaScopedModelForProvider("antigravity", "gemini-4-argon"), "family:argon");
++  assert.equal(getQuotaScopedModelForProvider("antigravity", "gemini-4-argon"), "family:gemini");
+   assert.equal(getQuotaScopedModelForProvider("agy", "gemini-3.8-flash"), "family:gemini");
+   assert.equal(getQuotaScopedModelForProvider("antigravity", "custom-model"), "custom-model");
+ 
+@@ -125,7 +146,7 @@ test("quota scoping and helpers handle non-Antigravity providers and other model
+   assert.equal(getQuotaScopeLabelForProvider("antigravity", "custom-model"), "model");
+ 
+   assert.equal(getQuotaFetchScope("openai", "gpt-4"), "*");
+-  assert.equal(getQuotaFetchScope("antigravity", "gemini-4-argon"), "family:argon");
++  assert.equal(getQuotaFetchScope("antigravity", "gemini-4-argon"), "family:gemini");
+   assert.equal(getQuotaFetchScope("antigravity", null), "*");
+ 
+   assert.equal(isAntigravityQuotaProvider("antigravity"), true);
+@@ -180,7 +201,7 @@ test("selectAntigravityQuotaWindowNames handles exact model match and other fami
+   );
+ });
+ 
+-test("quotaWindowNamesForScope keeps the shipped all-windows fallback for Gemini and Claude (only Argon fails open)", () => {
++test("quotaWindowNamesForScope keeps the shipped all-windows fallback for the Gemini pool and Claude", () => {
+   const geminiOnly = ["gemini_weekly", "gemini_session"];
+   const scopedClaude = quotaWindowNamesForScope(geminiOnly, {
+     provider: "antigravity",
+@@ -203,6 +224,13 @@ test("quotaWindowNamesForScope keeps the shipped all-windows fallback for Gemini
+     ),
+     50
+   );
++  assert.equal(
++    remainingPercentFromQuotaWindows(
++      { claude_gpt_weekly: { percentUsed: 0.5 } },
++      { provider: "antigravity", requestedModel: "antigravity/gemini-4-argon" }
++    ),
++    50
++  );
+ });
+ 
+ test("remainingPercentFromQuotaWindows stays unknown (null) for unreported windows on non-Antigravity providers", () => {
+diff --git a/tests/unit/services/antigravityWeeklyQuota.test.ts b/tests/unit/services/antigravityWeeklyQuota.test.ts
+index 9f380dec..e7e896e5 100644
+--- a/tests/unit/services/antigravityWeeklyQuota.test.ts
++++ b/tests/unit/services/antigravityWeeklyQuota.test.ts
+@@ -173,7 +173,7 @@ test("detectAntigravityArgonEligibility returns true for Argon-entitled accounts
+   assert.equal(detectAntigravityArgonEligibility(summaryWithArgonBucket), true);
+ });
+ 
+-test("detectAntigravityArgonEligibility returns false for non-Argon accounts or when Argon bucket is disabled", () => {
++test("detectAntigravityArgonEligibility treats a missing Argon group as eligible and still honours a disabled bucket", () => {
+   const nonArgonSummary = {
+     groups: [
+       {
+@@ -220,7 +220,9 @@ test("detectAntigravityArgonEligibility returns false for non-Argon accounts or
+ 
+   const quotas = parseAntigravityWeeklyQuotas(nonArgonSummary);
+ 
+-  assert.equal(detectAntigravityArgonEligibility(nonArgonSummary), false);
++  // Argon now draws from the shared Gemini pool; the absent group must not mark
++  // the account ineligible and exclude every gemini-4 model.
++  assert.equal(detectAntigravityArgonEligibility(nonArgonSummary), true);
+   assert.equal(quotas.gemini_4_argon_weekly, undefined);
+   assert.equal(quotas.argon_weekly, undefined);
+   assert.equal(detectAntigravityArgonEligibility(disabledArgonBucketSummary), false);
+@@ -283,7 +285,7 @@ test("parseAntigravityQuotaSummary distinguishes Pro plan with Argon group vs Ul
+   assert.equal(parsedUltra.quotas.gemini_weekly?.remainingPercentage, 95);
+ 
+   const parsedFreeWithoutArgon = parseAntigravityQuotaSummary(ultraSummary, "Free");
+-  assert.equal(parsedFreeWithoutArgon.hasArgon, false);
++  assert.equal(parsedFreeWithoutArgon.hasArgon, true);
+ });
+ 
+ test("fetchAndParseAntigravityWeeklyQuotas and fetchAndParseAntigravityQuotaSummary handle network responses and fallback group IDs", async () => {
+-- 
+2.41.0
+
