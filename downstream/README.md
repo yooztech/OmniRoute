@@ -311,6 +311,10 @@ Node 单测应带上项目既有的 tsx、polyfill 与 `tests/_setup/isolateData
 `20261120120000`。启动时仅归档同名的历史 `213` / `226` 账本条目，不改动已有列值，
 也不占用官方 `213` / `226`。本版仍固定在 `v3.8.53`。
 
+补丁 `0007` 对齐 Codex CLI 的 HTTP 请求压缩：默认仅压缩发往
+`https://chatgpt.com/backend-api/codex/responses` 的 Codex OAuth POST 请求体，
+不压缩旧 `/responses/compact`；可设 `OMNIROUTE_CODEX_REQUEST_COMPRESSION=false` 关闭。
+
 #### fork.3 恢复验证（2026-11-09）
 
 唯一目标是恢复 fork.6 升级时丢失的行为，不删除既有功能或放宽安全边界。

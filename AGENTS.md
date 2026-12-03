@@ -25,11 +25,11 @@ npm run check:docs-all         # Run after changing documentation (includes fabr
 
 Running tests: see [Testing](#testing) below (run the most focused test for changed code first).
 
-Temporary downstream backport: when upgrading to v3.8.53 or later, remove
+Temporary downstream backport: during an explicitly authorized upgrade to v3.8.53 or later, remove
 `downstream/patches/0004-backport-pr-18778-turn-guard-self-retry.patch` only after
 confirming the upgraded source actually contains the changes from official PR #18778;
 the version number alone is not proof. Remove its `series` entry and `tests.json`
-mapping and bump `downstream/config.json` revision, preserving all other patches.
+mapping, preserving all other patches. Change the fork revision only if explicitly authorized.
 
 ---
 
@@ -301,6 +301,13 @@ Commit those artifacts inside the `_tasks/` repo (`git -C _tasks …`), never in
 ---
 
 ## Git Workflow
+
+**Never bump a version without an explicit operator request.** This includes the
+project release version, the pinned upstream release, and the downstream fork
+revision (`revision` in `downstream/config.json`, which controls `-fork.N` tags).
+A fix, feature, patch update, or request to build or publish does not authorize
+a version bump. Leave version fields and tags unchanged unless the operator
+explicitly requests that version change.
 
 ### Downstream patch maintenance
 

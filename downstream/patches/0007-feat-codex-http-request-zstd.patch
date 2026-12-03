@@ -3,12 +3,11 @@ From: yooztech <service@yooztech.com>
 Date: Wed, 02 Dec 2026 15:19:10 +0800
 Subject: [PATCH] feat(codex): compress OAuth Responses HTTP requests with Zstd
 
-Encode the serialized JSON at dispatch so redirects and rewritten retries
-use the appropriate body for each destination. Preserve WebSocket frames,
-request logs and existing proxy replay policy.
+Match the Codex CLI default for HTTP Responses requests, with an opt-out.
+Encode the final JSON at dispatch and leave the legacy compact endpoint,
+WebSocket frames, request logs and proxy replay policy unchanged.
 
 diff --git a/open-sse/executors/dispatchPin.ts b/open-sse/executors/dispatchPin.ts
-index b49778b663..2476a7f10b 100644
 --- a/open-sse/executors/dispatchPin.ts
 +++ b/open-sse/executors/dispatchPin.ts
 @@ -1,3 +1,5 @@
@@ -31,7 +30,7 @@ index b49778b663..2476a7f10b 100644
  
  /**
   * `fetch(url, init)` for provider dispatch, with a connect-time DNS-rebinding guard
-@@ -89,13 +96,42 @@ export function dispatchGuarded(
+@@ -89,13 +96,41 @@ export function dispatchGuarded(
    return dispatchFollowingRedirects(provider, url, init, credentials);
  }
  
@@ -44,30 +43,29 @@ index b49778b663..2476a7f10b 100644
    isRedirectHop: boolean
  ): Promise<Response> {
 +  if (
++    process.env.OMNIROUTE_CODEX_REQUEST_COMPRESSION !== "false" &&
 +    provider === "codex" &&
 +    credentials?.accessToken &&
 +    init.method === "POST" &&
 +    typeof init.body === "string"
 +  ) {
 +    const { origin, pathname } = new URL(url);
-+    if (
-+      origin === "https://chatgpt.com" &&
-+      (pathname === "/backend-api/codex/responses" ||
-+        pathname === "/backend-api/codex/responses/compact")
-+    ) {
-+      // Encode this hop's final JSON, not the object used by validation, logs or a rewritten retry.
-+      init.signal?.throwIfAborted();
-+      const body = await compressZstd(init.body);
-+      init.signal?.throwIfAborted();
-+      // The Codex fingerprint also preserves the case and order of unrelated headers.
++    if (origin === "https://chatgpt.com" && pathname === "/backend-api/codex/responses") {
++      // Keep the casing and order of unrelated Codex fingerprint headers.
 +      const headers =
 +        init.headers instanceof Headers || Array.isArray(init.headers)
 +          ? Object.fromEntries(new Headers(init.headers))
 +          : { ...init.headers };
 +      for (const name of Object.keys(headers)) {
 +        const lower = name.toLowerCase();
-+        if (lower === "content-length" || lower === "content-encoding") delete headers[name];
++        if (lower === "content-encoding") {
++          throw new Error("Request compression was requested but Content-Encoding is already set");
++        }
++        if (lower === "content-length") delete headers[name];
 +      }
++      init.signal?.throwIfAborted();
++      const body = await compressZstd(init.body);
++      init.signal?.throwIfAborted();
 +      headers["Content-Encoding"] = "zstd";
 +      init = { ...init, headers, body };
 +    }
@@ -815,10 +813,9 @@ index 0000000000..dd7b00a79b
 +}
 diff --git a/tests/unit/codex-http-request-zstd.test.ts b/tests/unit/codex-http-request-zstd.test.ts
 new file mode 100644
-index 0000000000..9954fb1598
 --- /dev/null
 +++ b/tests/unit/codex-http-request-zstd.test.ts
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,217 @@
 +import assert from "node:assert/strict";
 +import { createServer, type IncomingHttpHeaders } from "node:http";
 +import { connect, type Socket } from "node:net";
@@ -884,6 +881,7 @@ index 0000000000..9954fb1598
 +    "all_proxy",
 +    "no_proxy",
 +    "ENABLE_TLS_FINGERPRINT",
++    "OMNIROUTE_CODEX_REQUEST_COMPRESSION",
 +  ];
 +  const oldEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
 +  for (const key of envKeys) delete process.env[key];
@@ -914,13 +912,15 @@ index 0000000000..9954fb1598
 +    provider = "codex",
 +    method = "POST",
 +    token: string | null = "oauth-token",
-+    proxied = true
++    proxied = true,
++    contentEncoding?: string
 +  ) {
 +    const headers = new Headers({
 +      "content-type": "application/json; charset=utf-8",
 +      "content-length": String(Buffer.byteLength(json)),
 +      "x-test-header": "unchanged",
 +    });
++    if (contentEncoding) headers.set("Content-Encoding", contentEncoding);
 +    const beforeHeaders = [...headers.entries()];
 +    const init: RequestInit = { method, headers, body: json };
 +    const credentials = token ? { accessToken: token } : {};
@@ -951,21 +951,38 @@ index 0000000000..9954fb1598
 +      assert.equal(Number(wire.headers["content-length"]), wire.body.length);
 +      assert.deepEqual(zstdDecompressSync(wire.body), Buffer.from(json, "utf8"));
 +    });
-+    for (const url of [responsesUrl, `${responsesUrl}/compact`]) {
-+      await t.test(`compresses ${new URL(url).pathname}`, async () => {
-+        const wire = await send(url);
-+        assert.equal(wire.method, "POST");
-+        assert.equal(wire.headers["content-encoding"], "zstd");
-+        assert.equal(wire.headers["content-type"], "application/json; charset=utf-8");
-+        assert.equal(wire.headers["x-test-header"], "unchanged");
-+        assert.equal(Number(wire.headers["content-length"]), wire.body.length);
-+        assert.ok(wire.body.length < Buffer.byteLength(json));
-+        assert.deepEqual(zstdDecompressSync(wire.body), Buffer.from(json, "utf8"));
-+      });
-+    }
++    await t.test("compresses /responses through the proxy", async () => {
++      const wire = await send(responsesUrl);
++      assert.equal(wire.method, "POST");
++      assert.equal(wire.headers["content-encoding"], "zstd");
++      assert.equal(wire.headers["content-type"], "application/json; charset=utf-8");
++      assert.equal(wire.headers["x-test-header"], "unchanged");
++      assert.equal(Number(wire.headers["content-length"]), wire.body.length);
++      assert.ok(wire.body.length < Buffer.byteLength(json));
++      assert.deepEqual(zstdDecompressSync(wire.body), Buffer.from(json, "utf8"));
++    });
++
++    await t.test("the opt-out sends the original JSON", async () => {
++      process.env.OMNIROUTE_CODEX_REQUEST_COMPRESSION = "false";
++      try {
++        const wire = await send(responsesUrl);
++        assert.equal(wire.headers["content-encoding"], undefined);
++        assert.deepEqual(wire.body, Buffer.from(json, "utf8"));
++      } finally {
++        delete process.env.OMNIROUTE_CODEX_REQUEST_COMPRESSION;
++      }
++    });
++
++    await t.test("existing Content-Encoding is rejected before dispatch", async () => {
++      await assert.rejects(
++        () => send(responsesUrl, "codex", "POST", "oauth-token", true, "gzip"),
++        /Content-Encoding is already set/
++      );
++    });
 +
 +    const exclusions: [string, string, string, string, string | null][] = [
 +      ["missing OAuth token", responsesUrl, "codex", "POST", null],
++      ["legacy compact endpoint", `${responsesUrl}/compact`, "codex", "POST", "token"],
 +      [
 +        "custom host",
 +        "https://example.invalid/backend-api/codex/responses",
