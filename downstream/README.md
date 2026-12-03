@@ -27,6 +27,7 @@
   WS 请求日志的 TTFT 记录每轮实测的首输出时间；未观察到输出时留空，不以总耗时替代。
   日志表格在「请求协议」前标出客户端到 OmniRoute 的 `HTTP`、`SSE` 或 `WS`；
   无法判定传输方式的旧记录不显示标签。
+  详情页只提示真实 HTTP 状态码的差异；Responses 的 `completed` 等生成状态不作为 HTTP 状态码。
   恢复显式 `reasoning_effort: null` 不回退到嵌套字段、不换行及描述性无障碍标签；
   对已确认对应的实时／持久化日志恢复持久化行优先，保留代际关联，避免隐藏真正的新重试。
   旧 fork.6 的 `213_call_logs_requested_service_tier` 会先保留为
@@ -54,13 +55,18 @@
   保留省略标记和用量，不重发模型请求。
   容器日志区分 `prepare`、`connect`、同步 `send`、异步 `upstream` 和 `history`，
   只输出受控的诊断字段。`history` 反映桥接请求失败，不代表 SQLite 已确认落盘。
-  上游握手遇到 `Connect → unexpected EOF` 或失效的新 socket 时，可在同一路由重试；
-  这些情况与代理出口故障共用一次重试预算。无法确定代理配置时不转为直连。
-  明确的出口故障不写 Codex 账号冷却；确定未提交的代理故障可等待 3 秒沿原出口重试一次。
+  在尚未发送 `response.create` 时，已识别的瞬时网络错误、已关闭的新 socket，以及
+  握手返回 408/500/502/503/504（未提供 `Retry-After`）可以在原账号、原出口静默重试。
+  首次尝试不计入预算：准备阶段的代理解析和后续握手合计最多额外重试 5 次。
+  握手重试限于首次握手开始后的 20 秒，不截短首次握手；迟到的 socket 关闭，不发送请求。
+  非代理故障首次立即重试，连续失败后逐步退避。426、鉴权拒绝、证书错误不按瞬时错误重试。
+  无法确定代理配置时不转为直连。
+  明确的出口故障不写 Codex 账号冷却；确定未提交的代理故障每次等待 3 秒，沿原出口重试。
   预算耗尽时 WS 桥结束本轮，不主动降级；同一客户端的新请求不能抢在旧租约释放前入场。
   请求已提交且执行状态不明时不重放。
   仍有代理分配但没有可用成员时，WS 不改用直连。Codex HTTP 经显式代理发送后，
-  若无法确认是否已送达，外层路由也不会换账号或换目标重发。
+  若无法确认是否已送达，外层路由也不会换账号或换目标重发。即使 Codex 本身就是全局兜底模型，
+  也返回这次发送的故障，不因 502 再次提交。影子目标的拒绝不会取消或覆盖主请求。
   空闲上游断开时立即关闭下游、释放租约，不给已完成的请求补记失败。每轮更新的
   `x-codex-turn-metadata` 不触发重连，也不把首次握手的 turn ID 填入后续请求；账号、授权或路由变化仍不复用旧 socket。
   上游被替换或因代理故障退役后，旧链增量不转发，交由客户端在新连接上重建输入。
@@ -79,13 +85,15 @@
   空闲时原样转发同一响应的终态别名，不重复记账。
   新 WS 单独竞争名额。显式 `maxConcurrent: 0` 不限并发，未配置时上限为 1。
   Responses 续轮：启用详细日志的已认证请求可用 `previous_response_id` 和新的工具结果继续。
-  已完成轮次若含加密推理，服务端独立保存该轮完整协议输入和输出，按原顺序重建；日志和导出仍脱敏。
-  私有续轮数据按 API key 隔离、加密落盘，随所属请求记录删除。恢复备份时须保留原存储加密密钥；
-  未配置 `STORAGE_ENCRYPTION_KEY` 的实例须保留数据目录中的 `responses-replay.key`。
+  已完成轮次的续接输入和输出保存在原有的调用日志详情文件里，不另写 SQLite 表。
+  续接所需的 `encrypted_content` 保留上游原值，因此读取或导出这些详情也能取得它；
+  应按完整对话内容保护日志目录和导出文件。关闭详细日志或启用 API key 的 `noLog` 不保存续接详情。
+  已交付完整 `response.completed` 后客户端不必再等待 SSE 连接结束；终态交付前取消不保存为完整轮次。
   旧记录若只剩截断或脱敏后的副本、没有可用原文，仍返回 `previous_response_not_found`，不伪造历史。
   请求日志分别标出上一轮历史重建和本轮断流后的续写；重建历史不代表本轮成功或已有模型输出。
   Codex 明确拒绝图片输入时返回请求错误，不按 `STREAM_EARLY_EOF` 换账号重试。
-  真正没有错误诊断的提前断流仍按原策略处理。
+  真正没有错误诊断的提前断流仍按原策略处理；透明重试若收到明确的图片 HTTP 400，
+  则返回该次拒绝，不再因前一次断流重发请求。
 - `0007`：Codex OAuth 向 `chatgpt.com/backend-api/codex/responses` 及其 `/compact`
   端点发送 HTTP POST 时，用 Zstd 压缩最终 JSON 请求体。直连和代理使用相同的压缩字节；
   不删减上下文，不改变 WebSocket、超时或重试策略。
@@ -95,8 +103,37 @@
 旧格式同 ID 行的去重行为，不把不同代际的真实重试合并。
 同域名的内外网分流解析不影响来源判断。Nginx 必须覆盖客户端传入的转发头，
 路由器必须保留公网源地址；若公网请求被 SNAT 为内网地址，不能据此授予 LOCAL 权限。
-补丁不新增上游请求重试，不修改 Dockerfile、依赖安装或发布流程。
+补丁不重放已提交且结果不明的模型请求，不修改 Dockerfile、依赖安装或发布流程。
 不部署、不重启线上服务。
+
+### 已部署旧版 `0006` 的一次性清理
+
+先备份数据卷，换用修正后的镜像，再从 Docker 宿主机执行以下命令（容器名按需替换）。
+新安装无需执行。旧表中的快照不会回填到历史日志；仅靠那些快照续接的客户端需要重发完整历史。
+
+```sh
+docker exec -i omniroute node <<'NODE'
+const { DatabaseSync } = require("node:sqlite");
+const { realpathSync } = require("node:fs");
+const { join } = require("node:path");
+const db = new DatabaseSync(realpathSync(join(process.env.DATA_DIR || "/app/data", "storage.sqlite")));
+try {
+  db.exec(`
+    PRAGMA busy_timeout = 5000;
+    BEGIN IMMEDIATE;
+    DROP TRIGGER IF EXISTS trg_call_logs_delete_responses_replay_state;
+    DROP TABLE IF EXISTS responses_replay_state;
+    DELETE FROM _omniroute_migrations
+      WHERE version = '20261202070000' AND name = 'responses_replay_state';
+    COMMIT;
+  `);
+} finally {
+  db.close();
+}
+NODE
+```
+
+该命令不删除 `call_logs` 或详情文件。删除表后 SQLite 可以重用空页，但数据库文件不一定立即变小。
 
 `scripts/check/check-workflows.mjs` 的 scheduled guard 仅为精确文件名
 `downstream-update.yml` 增加工具层兼容：该工作流只允许 `yooztech/OmniRoute`

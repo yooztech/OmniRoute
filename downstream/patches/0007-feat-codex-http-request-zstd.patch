@@ -112,7 +112,7 @@ index 91eace8af0..6f7e1f29d8 100644
        { error: { message: "Unsupported parameter: service_tier" } },
        { status: 400 }
 diff --git a/tests/integration/chat-pipeline.test.ts b/tests/integration/chat-pipeline.test.ts
-index 3027c72c1b..7a3a760d62 100644
+index 4013bfff69..494b304ee2 100644
 --- a/tests/integration/chat-pipeline.test.ts
 +++ b/tests/integration/chat-pipeline.test.ts
 @@ -1,3 +1,4 @@
@@ -120,7 +120,7 @@ index 3027c72c1b..7a3a760d62 100644
  import test from "node:test";
  import assert from "node:assert/strict";
  import fs from "node:fs";
-@@ -541,7 +542,7 @@ test("chat pipeline handles OpenAI passthrough with valid API key auth", async (
+@@ -544,7 +545,7 @@ test("chat pipeline handles OpenAI passthrough with valid API key auth", async (
        url: String(url),
        method: init.method || "GET",
        headers: toPlainHeaders(init.headers),
@@ -129,7 +129,7 @@ index 3027c72c1b..7a3a760d62 100644
      });
      return buildOpenAIResponse("OpenAI passthrough");
    };
-@@ -611,7 +612,7 @@ test("#11884 chat pipeline sends a custom node's edited Chat API type upstream",
+@@ -614,7 +615,7 @@ test("#11884 chat pipeline sends a custom node's edited Chat API type upstream",
        url: String(url),
        method: init.method || "GET",
        headers: toPlainHeaders(init.headers),
@@ -138,7 +138,7 @@ index 3027c72c1b..7a3a760d62 100644
      };
      fetchCalls.push(call);
      if (!call.url.startsWith(baseUrl)) {
-@@ -661,7 +662,7 @@ test("chat pipeline persists Codex responses cache and reasoning tokens to call
+@@ -664,7 +665,7 @@ test("chat pipeline persists Codex responses cache and reasoning tokens to call
      fetchCalls.push({
        url: String(url),
        headers: toPlainHeaders(init.headers),
@@ -147,7 +147,7 @@ index 3027c72c1b..7a3a760d62 100644
      });
      return buildOpenAIResponsesSSE();
    };
-@@ -719,7 +720,7 @@ test("chat pipeline applies Codex OAuth fingerprint and priority tier inside com
+@@ -722,7 +723,7 @@ test("chat pipeline applies Codex OAuth fingerprint and priority tier inside com
    globalThis.fetch = async (_url, init: RequestInit = {}) => {
      fetchCalls.push({
        headers: toPlainHeaders(init.headers),
@@ -156,7 +156,7 @@ index 3027c72c1b..7a3a760d62 100644
      });
      return buildOpenAIResponsesSSE({ text: "combo priority ok", model: "gpt-5.5" });
    };
-@@ -764,8 +765,8 @@ test("chat pipeline applies Codex CLI fingerprint to OAuth responses requests",
+@@ -767,8 +768,8 @@ test("chat pipeline applies Codex CLI fingerprint to OAuth responses requests",
      fetchCalls.push({
        url: String(url),
        headers: toPlainHeaders(init.headers),
@@ -167,7 +167,7 @@ index 3027c72c1b..7a3a760d62 100644
      });
      return buildOpenAIResponsesSSE({ text: "fingerprint ok" });
    };
-@@ -856,7 +857,7 @@ test("chat pipeline fails closed on an unresolvable previous_response_id and kee
+@@ -859,7 +860,7 @@ test("chat pipeline fails closed on an unresolvable previous_response_id and kee
      fetchCalls.push({
        url: String(url),
        headers: toPlainHeaders(init.headers),
@@ -176,7 +176,7 @@ index 3027c72c1b..7a3a760d62 100644
      });
      return buildOpenAIResponsesSSE({ text: "stateless responses ok", model: "gpt-5.5" });
    };
-@@ -987,7 +988,11 @@ test("responses route never replays a truncated PNG and still continues lossless
+@@ -990,7 +991,11 @@ test("responses route never replays a truncated PNG and still continues lossless
        .getDbInstance()
        .prepare("SELECT detail_state FROM call_logs WHERE response_id = ?")
        .get(firstId);
@@ -189,20 +189,7 @@ index 3027c72c1b..7a3a760d62 100644
  
      const delta = [
        {
-@@ -1005,7 +1010,11 @@ test("responses route never replays a truncated PNG and still continues lossless
-     );
-     const secondBody = await second.json();
-     if (label === "large-png") {
--      assert.equal(secondBody.error?.code, "previous_response_not_found", JSON.stringify(secondBody));
-+      assert.equal(
-+        secondBody.error?.code,
-+        "previous_response_not_found",
-+        JSON.stringify(secondBody)
-+      );
-       assert.equal(second.status, 400);
-       assert.equal(calls.length, 1, "never send a clipped image or a text-only reconstruction");
-     } else {
-@@ -1033,7 +1042,7 @@ test("chat pipeline preserve mode forwards previous_response_id for responses re
+@@ -1271,7 +1276,7 @@ test("chat pipeline preserve mode forwards previous_response_id for responses re
      fetchCalls.push({
        url: String(url),
        headers: toPlainHeaders(init.headers),
@@ -211,7 +198,7 @@ index 3027c72c1b..7a3a760d62 100644
      });
      return buildOpenAIResponsesSSE({ text: "preserve responses ok", model: "gpt-5.5" });
    };
-@@ -1065,7 +1074,7 @@ test("chat pipeline treats Codex /responses/compact as non-streaming JSON", asyn
+@@ -1303,7 +1308,7 @@ test("chat pipeline treats Codex /responses/compact as non-streaming JSON", asyn
      fetchCalls.push({
        url: String(url),
        headers: toPlainHeaders(init.headers),
@@ -220,7 +207,7 @@ index 3027c72c1b..7a3a760d62 100644
      });
      return buildOpenAIResponsesJson();
    };
-@@ -1107,7 +1116,7 @@ test("chat pipeline serves repeated /v1/responses requests as MISS then HIT and
+@@ -1345,7 +1350,7 @@ test("chat pipeline serves repeated /v1/responses requests as MISS then HIT and
      fetchCalls.push({
        url: String(url),
        headers: toPlainHeaders(init.headers),
@@ -229,7 +216,7 @@ index 3027c72c1b..7a3a760d62 100644
      });
      return buildOpenAIResponsesSSE({
        text: "cached semantic response",
-@@ -1197,7 +1206,7 @@ test("chat pipeline translates OpenAI requests to Claude and returns OpenAI-shap
+@@ -1435,7 +1440,7 @@ test("chat pipeline translates OpenAI requests to Claude and returns OpenAI-shap
      fetchCalls.push({
        url: String(url),
        headers: toPlainHeaders(init.headers),
@@ -238,7 +225,7 @@ index 3027c72c1b..7a3a760d62 100644
      });
      return buildClaudeResponse("Claude translated reply");
    };
-@@ -1231,7 +1240,7 @@ test("chat pipeline translates OpenAI requests to Gemini and returns OpenAI-shap
+@@ -1469,7 +1474,7 @@ test("chat pipeline translates OpenAI requests to Gemini and returns OpenAI-shap
      fetchCalls.push({
        url: String(url),
        headers: toPlainHeaders(init.headers),
@@ -247,7 +234,7 @@ index 3027c72c1b..7a3a760d62 100644
      });
      return buildGeminiResponse("Gemini translated reply");
    };
-@@ -1265,7 +1274,7 @@ test("chat pipeline translates Claude-format requests into OpenAI upstream and b
+@@ -1503,7 +1508,7 @@ test("chat pipeline translates Claude-format requests into OpenAI upstream and b
      fetchCalls.push({
        url: String(url),
        headers: toPlainHeaders(init.headers),
@@ -256,7 +243,7 @@ index 3027c72c1b..7a3a760d62 100644
      });
      return buildOpenAIResponse("OpenAI answered Claude client");
    };
-@@ -1643,7 +1652,7 @@ test("chat pipeline injects memory context before sending the upstream request",
+@@ -1881,7 +1886,7 @@ test("chat pipeline injects memory context before sending the upstream request",
    globalThis.fetch = async (url, init: RequestInit = {}) => {
      fetchCalls.push({
        url: String(url),
@@ -265,7 +252,7 @@ index 3027c72c1b..7a3a760d62 100644
      });
      return buildOpenAIResponse("Memory-aware reply");
    };
-@@ -1711,7 +1720,7 @@ test("chat pipeline injects skills into tools and intercepts tool calls with ski
+@@ -1949,7 +1954,7 @@ test("chat pipeline injects skills into tools and intercepts tool calls with ski
    globalThis.fetch = async (url, init: RequestInit = {}) => {
      fetchCalls.push({
        url: String(url),

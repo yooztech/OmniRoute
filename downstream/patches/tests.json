@@ -129,6 +129,7 @@
             "./node_modules/vitest/vitest.mjs",
             "run",
             "tests/unit/request-logger-request-intent-badges.test.tsx",
+            "tests/unit/ui/upstream-http-attempt-logs.test.tsx",
             "--maxWorkers=1"
           ]
         }
@@ -313,6 +314,7 @@
             "--test-force-exit",
             "--test-concurrency=2",
             "tests/integration/codex-image-rejection.test.ts",
+            "tests/unit/combo-shadow-terminal-latch.test.ts",
             "tests/unit/stream-readiness-codex-image-rejection.test.ts",
             "tests/unit/empty-retry-credential-rollback-14715.test.ts",
             "tests/unit/codex-image-input-admission.test.ts"
@@ -359,6 +361,9 @@
             "./tests/_setup/isolateDataDir.ts",
             "--test",
             "--test-concurrency=2",
+            "tests/unit/12695-transient-backend-retry.test.ts",
+            "tests/unit/stream-recovery.test.ts",
+            "tests/unit/chatcore-stream-finalize.test.ts",
             "tests/unit/responses-continuation-store.test.ts",
             "tests/unit/db/responses-replay-state.test.ts",
             "tests/unit/chatcore-attempt-logging.test.ts",

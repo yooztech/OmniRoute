@@ -1716,3 +1716,94 @@ index 0000000000..b24b3258cf
 @@ -0,0 +1,2 @@
 +-- Client-facing response transport; older rows can have no recorded transport.
 +ALTER TABLE call_logs ADD COLUMN client_transport TEXT DEFAULT NULL;
+diff --git a/src/shared/components/RequestLoggerDetail.tsx b/src/shared/components/RequestLoggerDetail.tsx
+index 39385cc89e..ec7b1312ae 100644
+--- a/src/shared/components/RequestLoggerDetail.tsx
++++ b/src/shared/components/RequestLoggerDetail.tsx
+@@ -26,6 +26,10 @@ import Button from "./Button";
+ import Icon from "./Icon";
+ import { computeBarRange, type TimelineLog } from "./RequestTimeline.utils";
+ 
++function isHttpStatus(value: unknown): value is number {
++  return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599;
++}
++
+ // HTTP status → kit Badge tone (2xx success, 4xx warning, 5xx error).
+ function httpStatusTone(status: number) {
+   if (status >= 200 && status < 300) return "success" as const;
+@@ -472,9 +476,15 @@ export default function RequestLoggerDetail({
+   };
+ 
+   const upstreamHttp = parseUpstreamHttp(detail?.upstreamHttp ?? log.upstreamHttp);
+-  const providerStatus =
+-    upstreamHttp?.send?.status ?? detail?.pipelinePayloads?.providerResponse?.status;
+-  const hasStatusDiscrepancy = providerStatus && providerStatus !== log.status;
++  // Older HTTP logs have a logProviderResponse envelope; WS logs store the protocol body here.
++  const legacyResponse = detail?.pipelinePayloads?.providerResponse;
++  const providerStatus = upstreamHttp
++    ? upstreamHttp.send?.status
++    : typeof legacyResponse?.statusText === "string"
++      ? legacyResponse.status
++      : undefined;
++  const hasStatusDiscrepancy =
++    isHttpStatus(providerStatus) && isHttpStatus(log.status) && providerStatus !== log.status;
+ 
+   const formatDate = (iso) => {
+     if (iso == null) return "\u2014";
+diff --git a/tests/unit/ui/upstream-http-attempt-logs.test.tsx b/tests/unit/ui/upstream-http-attempt-logs.test.tsx
+index d47579c2af..dec8a202ed 100644
+--- a/tests/unit/ui/upstream-http-attempt-logs.test.tsx
++++ b/tests/unit/ui/upstream-http-attempt-logs.test.tsx
+@@ -252,8 +252,52 @@ it("transport errors and unobserved sends have truthful table/detail/related lab
+     )
+   );
+   expect(container.textContent).toContain("Upstream: 200");
++  expect(container.textContent).toContain(
++    "OmniRoute returned 502 even though provider returned 200"
++  );
+ });
+ 
++it.each([
++  ["WS completed", 200, { status: "completed" }, undefined, false],
++  ["raw provider body", 200, { status: 503 }, undefined, false],
++  ["legacy HTTP mismatch", 200, { status: 503, statusText: "Unavailable" }, undefined, true],
++  ["matching HTTP codes", 200, { status: 200, statusText: "OK" }, undefined, false],
++  ["no downstream HTTP code", 0, { status: 503, statusText: "Unavailable" }, undefined, false],
++  [
++    "no HTTP response observed",
++    200,
++    { status: 503, statusText: "Unavailable" },
++    { version: 1, groupId, role: "attempt", send: send(1, null, "no_response_observed") },
++    false,
++  ],
++] as const)(
++  "detail compares only HTTP status codes: %s",
++  async (_, status, providerResponse, upstreamHttp, warn) => {
++    await act(async () =>
++      root.render(
++        <RequestLoggerDetail
++          log={row("detail", status, { upstreamHttp })}
++          detail={{ pipelinePayloads: { providerResponse } }}
++          loading={false}
++          debugEnabled={false}
++          onClose={() => {}}
++          onCopy={async () => true}
++          onPrevious={undefined}
++          onNext={undefined}
++        />
++      )
++    );
++    const text = container.querySelector('[role="dialog"]')!.textContent;
++    if (warn) {
++      expect(text).toContain("Upstream: 503");
++      expect(text).toContain("OmniRoute returned 200 even though provider returned 503");
++    } else {
++      expect(text).not.toContain("Upstream:");
++      expect(text).not.toContain("OmniRoute returned");
++    }
++  }
++);
++
+ it("a final-only page retains recovery and excludes an unrelated collector with the same correlation", async () => {
+   const overflow = row("overflow", 200, {
+     upstreamHttp: { ...(final.upstreamHttp as Record<string, unknown>), total: 36, omitted: 4 },
