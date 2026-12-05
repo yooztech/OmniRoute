@@ -426,14 +426,16 @@ index f71960071a..b49778b663 100644
    hasAmbientProxyContext,
    isDirectFetchContext,
    isTlsFingerprintActive,
-@@ -105,7 +106,7 @@ function dispatchOnce(
+@@ -105,7 +106,8 @@ function dispatchOnce(
      isSelfHostedChatProvider(provider) ||
      !canGuardDirectConnection(provider, url)
    ) {
 -    return fetch(url, init);
 +    return provider === "codex" ? fetchCodexHttpDispatch(url, init) : fetch(url, init);
    }
-   return fetch(url, { ...init, dispatcher: getGuardedDispatcher(guard) } as RequestInit);
+-  return fetch(url, { ...init, dispatcher: getGuardedDispatcher(guard) } as RequestInit);
++  const pinned = { ...init, dispatcher: getGuardedDispatcher(guard) } as RequestInit;
++  return provider === "codex" ? fetchCodexHttpDispatch(url, pinned) : fetch(url, pinned);
  }
 diff --git a/open-sse/handlers/chatCore.ts b/open-sse/handlers/chatCore.ts
 index 5fb1772b39..07702cb670 100644
@@ -1347,7 +1349,7 @@ index 7bc0dbaaaf..7b60106652 100644
 +import { HTTP_STATUS } from "../../config/constants.ts";
 +import {
 +  CODEX_PROXY_EGRESS_CODE,
-+  CODEX_PROXY_EGRESS_MESSAGE,
++  getCodexProxyEgressMessage,
 +  markCodexProxyEgressResponse,
 +} from "../../utils/codexProxyEgress.ts";
 +import { buildErrorBody, createErrorResult, sanitizeErrorMessage } from "../../utils/error.ts";
@@ -1361,7 +1363,7 @@ index 7bc0dbaaaf..7b60106652 100644
 +export function createCodexProxyEgressResult(error: unknown) {
 +  const result = createErrorResult(
 +    HTTP_STATUS.BAD_GATEWAY,
-+    CODEX_PROXY_EGRESS_MESSAGE,
++    getCodexProxyEgressMessage(error),
 +    null,
 +    CODEX_PROXY_EGRESS_CODE
 +  );
@@ -1555,7 +1557,7 @@ index 2f294c0640..291603fa9f 100644
  import { projectFailureUsageErrorCode } from "./failureUsage.ts";
 +import {
 +  CODEX_PROXY_EGRESS_CODE,
-+  CODEX_PROXY_EGRESS_MESSAGE,
++  getCodexProxyEgressMessage,
 +  isCodexProxyEgressError,
 +} from "../../utils/codexProxyEgress.ts";
  import { isHedgeCancelledReasonError } from "../../services/combo/comboAbortReasons.ts";
@@ -1611,7 +1613,7 @@ index 2f294c0640..291603fa9f 100644
 -          }
 -        })();
 +      : isCodexProxyFailure
-+        ? CODEX_PROXY_EGRESS_MESSAGE
++        ? getCodexProxyEgressMessage(error)
 +        : (() => {
 +            try {
 +              return formatProviderError(
@@ -2009,7 +2011,15 @@ index 1c3b3fc4f3..0a42e53dfd 100644
        body: bodyForCacheWrite,
        headers: clientRawRequest?.headers,
        model,
-@@ -827,6 +864,11 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
+@@ -665,6 +702,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
+     onStreamComplete,
+     persistFailureUsage,
+     onStreamFailure,
++    skipTransportFailureAccountHealth: provider === "codex",
+     hasEmittedOutput: () => streamEmittedOutput(transformStream),
+     readPartialUsage: () => readStreamPartialUsage(transformStream),
+   });
+@@ -827,6 +865,11 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
      credentialRedactionEnabled: credentialGate.credentialRedactionEnabled,
      credentialDisabledGuardrails: credentialGate.credentialDisabledGuardrails,
      piiDisabledGuardrails: piiGate.piiDisabledGuardrails,
@@ -2021,7 +2031,7 @@ index 1c3b3fc4f3..0a42e53dfd 100644
      // Same adaptive budget the pre-handoff readiness gate above just used —
      // reasoning models that legitimately take a while to say anything keep
      // that same patience for their first REAL content, not just their first
-@@ -842,7 +884,35 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
+@@ -842,7 +885,35 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
        credentials
      ),
    });
@@ -2702,15 +2712,154 @@ index 0000000000..2ded82b097
 +export function inheritCodexImageRejection(source: Response, target: Response): Response {
 +  return isCodexImageRejection(source) ? markCodexImageRejection(target) : target;
 +}
+diff --git a/open-sse/utils/codexHttpSseOpening.ts b/open-sse/utils/codexHttpSseOpening.ts
+new file mode 100644
+--- /dev/null
++++ b/open-sse/utils/codexHttpSseOpening.ts
+@@ -0,0 +1,133 @@
++const MAX_OPENING_BYTES = 64 * 1024;
++const FRAME_SEPARATOR = /\r\n\r\n|\n\n|\r\r|\r\n\n|\n\r\n/;
++const LIFECYCLE = new Set(["response.created", "response.in_progress", "ping", "keepalive"]);
++const TRANSPORT_CODES = new Set([
++  "UND_ERR_SOCKET",
++  "UND_ERR_BODY_TIMEOUT",
++  "ECONNRESET",
++  "EPIPE",
++  "ERR_HTTP2_STREAM_ERROR",
++  "ERR_HTTP2_SESSION_ERROR",
++  "ERR_HTTP2_GOAWAY_SESSION",
++  "TLS_FIRST_BYTE_WATCHDOG_TIMEOUT",
++]);
++
++export function isCodexOpeningTransportFailure(error: unknown): boolean {
++  for (let cause = error, depth = 0; cause && typeof cause === "object" && depth < 8; depth++) {
++    const value = cause as { name?: unknown; code?: unknown; cause?: unknown };
++    if (value.name === "AbortError" || value.name === "ResponseAborted") return false;
++    if (typeof value.code === "string" && TRANSPORT_CODES.has(value.code)) return true;
++    cause = value.cause;
++  }
++  return false;
++}
++
++export function isCodexSse(response: Response): boolean {
++  return (
++    response.ok &&
++    !!response.body &&
++    (response.headers.get("content-type") ?? "").toLowerCase().startsWith("text/event-stream")
++  );
++}
++
++function isOpeningFrame(frame: string): boolean {
++  const data: string[] = [];
++  let event = "";
++  for (const line of frame.split(/\r\n|\r|\n/)) {
++    if (!line || line.startsWith(":")) continue;
++    if (line.startsWith("event:")) event = line.slice(6).trim();
++    else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
++    else return false;
++  }
++  if (event && !LIFECYCLE.has(event)) return false;
++  if (data.length === 0) return true;
++  try {
++    const payload = JSON.parse(data.join("\n"));
++    if (!payload || !LIFECYCLE.has(payload.type) || (event && event !== payload.type)) return false;
++    const response = payload.response;
++    return (
++      !payload.error &&
++      !payload.output?.length &&
++      !response?.error &&
++      !response?.output?.length &&
++      !response?.incomplete_details &&
++      (!response?.status || response.status === "queued" || response.status === "in_progress")
++    );
++  } catch {
++    return false;
++  }
++}
++
++/** Hold only the opening lifecycle, so a discarded attempt cannot leak its response ID. */
++export async function holdCodexSseOpening(response: Response): Promise<Response> {
++  const reader = response.body!.getReader();
++  const decoder = new TextDecoder();
++  const chunks: Uint8Array[] = [];
++  let pending = "";
++  let bytes = 0;
++  try {
++    scan: for (;;) {
++      const { done, value } = await reader.read();
++      // A clean EOF carries no transport error; leave it to existing stream recovery.
++      if (done) break;
++      chunks.push(value);
++      bytes += value.byteLength;
++      // Unknown or oversized input commits conservatively; never replay it.
++      if (bytes >= MAX_OPENING_BYTES) break;
++      pending += decoder.decode(value, { stream: true });
++      for (
++        let boundary = FRAME_SEPARATOR.exec(pending);
++        boundary;
++        boundary = FRAME_SEPARATOR.exec(pending)
++      ) {
++        if (!isOpeningFrame(pending.slice(0, boundary.index))) break scan;
++        pending = pending.slice(boundary.index + boundary[0].length);
++      }
++    }
++  } catch (error) {
++    reader.releaseLock();
++    throw error;
++  }
++
++  let next = 0;
++  let cancelled = false;
++  const body = new ReadableStream<Uint8Array>(
++    {
++      async pull(controller) {
++        if (next < chunks.length) {
++          controller.enqueue(chunks[next++]);
++          if (next === chunks.length) chunks.length = 0;
++          return;
++        }
++        try {
++          const result = await reader.read();
++          if (cancelled) return;
++          if (result.done) {
++            reader.releaseLock();
++            controller.close();
++          } else {
++            controller.enqueue(result.value);
++          }
++        } catch (error) {
++          if (cancelled) return;
++          reader.releaseLock();
++          controller.error(error);
++        }
++      },
++      async cancel(reason) {
++        cancelled = true;
++        try {
++          await reader.cancel(reason);
++        } finally {
++          reader.releaseLock();
++        }
++      },
++    },
++    { highWaterMark: 0 }
++  );
++  return new Response(body, {
++    status: response.status,
++    statusText: response.statusText,
++    headers: response.headers,
++  });
++}
 diff --git a/open-sse/utils/codexProxyEgress.ts b/open-sse/utils/codexProxyEgress.ts
 new file mode 100644
 index 0000000000..ac945a5d2d
 --- /dev/null
 +++ b/open-sse/utils/codexProxyEgress.ts
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,57 @@
 +export const CODEX_PROXY_EGRESS_RETRY_DELAY_MS = 3000;
 +export const CODEX_PROXY_EGRESS_CODE = "proxy_egress_unreachable";
-+export const CODEX_PROXY_EGRESS_MESSAGE = "Codex upstream proxy is unreachable";
++const CODEX_PROXY_EGRESS_MESSAGE = "Codex upstream proxy is unreachable";
++const CODEX_OPENING_STREAM_MESSAGE = "Codex upstream connection closed before any output";
 +
 +type ProxyDelivery = "not_sent" | "possibly_sent";
 +
@@ -2724,8 +2873,9 @@ index 0000000000..ac945a5d2d
 +  responses: new WeakMap(),
 +});
 +
-+export function createCodexProxyEgressError(delivery: ProxyDelivery) {
-+  const error = Object.assign(new Error(CODEX_PROXY_EGRESS_MESSAGE), {
++export function createCodexProxyEgressError(delivery: ProxyDelivery, openingStream = false) {
++  const message = openingStream ? CODEX_OPENING_STREAM_MESSAGE : CODEX_PROXY_EGRESS_MESSAGE;
++  const error = Object.assign(new Error(message), {
 +    code: "PROXY_UNREACHABLE",
 +    errorCode: CODEX_PROXY_EGRESS_CODE,
 +  });
@@ -2735,6 +2885,12 @@ index 0000000000..ac945a5d2d
 +
 +export function isCodexProxyEgressError(error: unknown): boolean {
 +  return typeof error === "object" && error !== null && failures.has(error);
++}
++
++export function getCodexProxyEgressMessage(error: unknown): string {
++  return error instanceof Error && error.message === CODEX_OPENING_STREAM_MESSAGE
++    ? CODEX_OPENING_STREAM_MESSAGE
++    : CODEX_PROXY_EGRESS_MESSAGE;
 +}
 +
 +export function markCodexProxyEgressResponse(response: Response, error: unknown): void {
@@ -2815,6 +2971,61 @@ index ac83438dcb..6a7c9356c9 100644
                    })
                  : text.trim() ||
                    JSON.stringify({ error: { message: "stream_error", type: "stream_error" } });
+diff --git a/open-sse/utils/streamFailureFinalization.ts b/open-sse/utils/streamFailureFinalization.ts
+--- a/open-sse/utils/streamFailureFinalization.ts
++++ b/open-sse/utils/streamFailureFinalization.ts
+@@ -278,6 +278,7 @@ export function createStreamFailureFinalizers({
+   onStreamComplete,
+   persistFailureUsage,
+   onStreamFailure,
++  skipTransportFailureAccountHealth = false,
+   hasEmittedOutput = () => false,
+   readPartialUsage = () => null,
+ }: {
+@@ -290,6 +291,7 @@ export function createStreamFailureFinalizers({
+     aggregate?: PartialFailureUsageAggregate
+   ) => void;
+   onStreamFailure?: ((failure: StreamFailurePayload) => void) | null;
++  skipTransportFailureAccountHealth?: boolean;
+   hasEmittedOutput?: () => boolean;
+   /** Usage the stream accumulated before it ended early (see streamPartialUsage.ts). */
+   readPartialUsage?: () => PartialStreamUsage | null;
+@@ -337,9 +339,11 @@ export function createStreamFailureFinalizers({
+-  const handleStreamFailure = (failure: StreamFailurePayload) => {
++  const handleStreamFailure = (failure: StreamFailurePayload, notifyAccountHealth = true) => {
+     if (isStreamCompletionRecorded()) {
+       return true;
+     }
+     completeFailure(failure);
+-    notifyStreamFailure(onStreamFailure, hasEmittedOutput, failure);
++    if (notifyAccountHealth) {
++      notifyStreamFailure(onStreamFailure, hasEmittedOutput, failure);
++    }
+     return true;
+   };
+ 
+@@ -370,10 +374,15 @@ export function createStreamFailureFinalizers({
+ 
+-    handleStreamFailure({
+-      status,
+-      message: normalizedMessage + (status >= 500 ? transportDiagnosticSuffix(error) : ""),
+-      code,
+-      type,
+-    });
++    const transportSuffix = status >= 500 ? transportDiagnosticSuffix(error) : "";
++    // Only the actual transport cause counts, not a provider error payload or message.
++    handleStreamFailure(
++      {
++        status,
++        message: normalizedMessage + transportSuffix,
++        code,
++        type,
++      },
++      !(skipTransportFailureAccountHealth && transportSuffix)
++    );
+     return true;
+   };
+ 
 diff --git a/open-sse/utils/proxyFetch.ts b/open-sse/utils/proxyFetch.ts
 index 1582c04521..bc2badae8d 100644
 --- a/open-sse/utils/proxyFetch.ts
@@ -2827,40 +3038,95 @@ index 1582c04521..bc2badae8d 100644
  import { fetch as undiciFetch, Agent } from "undici";
  import {
    buildVercelRelayHeaders,
-@@ -23,6 +24,10 @@ import { tlsFingerprintProviderAllowed } from "./tlsFingerprintExclusions.ts";
+@@ -23,6 +24,16 @@ import { tlsFingerprintProviderAllowed } from "./tlsFingerprintExclusions.ts";
  import { describeFallbackFailure, redactProxyDetailsInMessage } from "./proxyFetchRedaction.ts";
  import { recordFinalTransportOutcome, recordProxiedSuccess } from "./proxyTransportOutcome.ts";
  import { sanitizeTransportError } from "./proxyTransportError.ts";
 +import {
 +  CODEX_PROXY_EGRESS_RETRY_DELAY_MS,
 +  createCodexProxyEgressError,
++  isCodexProxyEgressError,
 +} from "./codexProxyEgress.ts";
++import {
++  holdCodexSseOpening,
++  isCodexOpeningTransportFailure,
++  isCodexSse,
++} from "./codexHttpSseOpening.ts";
  import { isProxyReachable } from "@/lib/proxyHealth";
  import { isDirectBypassHost } from "./proxyDirectBypass.ts";
  import { noProxyMatch, resolveEnvProxyUrl } from "./proxyEnv.ts";
-@@ -146,6 +151,21 @@ function tagProxyUnreachable<T>(err: T): T {
+@@ -146,6 +157,70 @@ function tagProxyUnreachable<T>(err: T): T {
    return err;
  }
  
 +type CodexHttpProxyScope = { canRetry: boolean };
++type CodexHttpDispatch = {
++  proxyScope?: CodexHttpProxyScope;
++  probeSse: boolean;
++  retrying: boolean;
++  tls: boolean;
++};
 +
-+/** Only the executor's inference fetch participates, not refresh or telemetry fetches. */
-+export function fetchCodexHttpDispatch(url: string, init: RequestInit): Promise<Response> {
-+  const scope = codexHttpProxyContext.getStore();
-+  if (!scope) return fetch(url, init);
-+  codexHttpFetches.set(init, scope);
-+  return fetch(url, init).then((response) => {
-+    // A redirect or provider-level recovery may dispatch again, but this request
-+    // has already received headers. Do not spend the egress retry after that.
-+    scope.canRetry = false;
-+    return response;
-+  });
++/** Only inference dispatch participates, not token refresh or telemetry fetches. */
++export async function fetchCodexHttpDispatch(url: string, init: RequestInit): Promise<Response> {
++  const proxyScope = codexHttpProxyContext.getStore();
++  const probeSse =
++    init.method?.toUpperCase() === "POST" &&
++    (typeof init.body === "string" || ArrayBuffer.isView(init.body));
++  if (!proxyScope && !probeSse) return fetch(url, init);
++  const dispatch: CodexHttpDispatch = { proxyScope, probeSse, retrying: false, tls: false };
++  for (;;) {
++    init.signal?.throwIfAborted();
++    codexHttpFetches.set(init, dispatch);
++    let response: Response;
++    try {
++      response = await fetch(url, init);
++    } catch (error) {
++      init.signal?.throwIfAborted();
++      if (
++        dispatch.retrying &&
++        (isCodexProxyEgressError(error) || isCodexOpeningTransportFailure(error))
++      ) {
++        throw createCodexProxyEgressError("possibly_sent", true);
++      }
++      throw error;
++    } finally {
++      codexHttpFetches.delete(init);
++    }
++    const canRetry = !dispatch.retrying && (proxyScope?.canRetry ?? true);
++    // Opening-body recovery shares the send retry budget, not a second budget.
++    if (proxyScope) proxyScope.canRetry = false;
++    if (!probeSse || !isCodexSse(response)) return response;
++    try {
++      return await holdCodexSseOpening(dispatch.tls ? await guardTlsFirstByte(response) : response);
++    } catch (error) {
++      init.signal?.throwIfAborted();
++      if (!isCodexOpeningTransportFailure(error)) {
++        if (dispatch.tls && proxyScope) throw createCodexProxyEgressError("possibly_sent");
++        throw error;
++      }
++      if (!canRetry) throw createCodexProxyEgressError("possibly_sent", true);
++      await timers.setTimeout(CODEX_PROXY_EGRESS_RETRY_DELAY_MS, undefined, {
++        signal: init.signal ?? undefined,
++      });
++      dispatch.retrying = true;
++    }
++  }
++}
++
++function deferCodexTlsFirstByte(
++  response: Response,
++  dispatch: CodexHttpDispatch | undefined
++): boolean {
++  if (!dispatch?.probeSse || !isCodexSse(response)) return false;
++  dispatch.tls = true;
++  return true;
 +}
 +
  /** Per-request TLS identity and success telemetry. */
  type TlsFingerprintStore = {
    used: boolean;
-@@ -443,16 +463,54 @@ const PRE_SEND_ERROR_CODES = new Set([
+@@ -443,16 +518,54 @@ const PRE_SEND_ERROR_CODES = new Set([
    "UND_ERR_CONNECT_TIMEOUT",
  ]);
  
@@ -2917,27 +3183,27 @@ index 1582c04521..bc2badae8d 100644
  function isStrictPostReplayEnabled(): boolean {
    try {
      return isRegisteredFeatureFlagEnabled("PROXY_STRICT_POST_REPLAY_ENABLED");
-@@ -512,6 +570,8 @@ type PatchState = {
+@@ -512,6 +625,8 @@ type PatchState = {
    originalFetch: typeof globalThis.fetch;
    proxyContext: AsyncLocalStorage<unknown>;
    tlsFingerprintContext?: AsyncLocalStorage<TlsFingerprintStore>;
 +  codexHttpProxyContext?: AsyncLocalStorage<CodexHttpProxyScope>;
-+  codexHttpFetches?: WeakMap<RequestInit, CodexHttpProxyScope>;
++  codexHttpFetches?: WeakMap<RequestInit, CodexHttpDispatch>;
    isPatched: boolean;
  };
  
-@@ -541,6 +601,10 @@ const originalFetch = patchState.originalFetch;
+@@ -541,6 +656,10 @@ const originalFetch = patchState.originalFetch;
  const originalFetchWithDispatcher = originalFetch as FetchWithDispatcher;
  const proxyContext = patchState.proxyContext;
  const tlsFingerprintContext = patchState.tlsFingerprintContext;
 +const codexHttpProxyContext = (patchState.codexHttpProxyContext ??=
 +  new AsyncLocalStorage<CodexHttpProxyScope>());
 +const codexHttpFetches = (patchState.codexHttpFetches ??=
-+  new WeakMap<RequestInit, CodexHttpProxyScope>());
++  new WeakMap<RequestInit, CodexHttpDispatch>());
  
  /**
   * A loopback target is this process. Private-network peers are not loopback:
-@@ -606,7 +670,7 @@ function getTargetUrl(input) {
+@@ -606,7 +725,7 @@ function getTargetUrl(input) {
  export async function runWithProxyContext(
    proxyConfig,
    fn,
@@ -2946,7 +3212,7 @@ index 1582c04521..bc2badae8d 100644
  ) {
    if (typeof fn !== "function") {
      throw new TypeError("runWithProxyContext requires a callback function");
-@@ -643,6 +707,8 @@ export async function runWithProxyContext(
+@@ -643,6 +762,8 @@ export async function runWithProxyContext(
    // only if the probe resolves UNREACHABLE while the request is still in flight
    // do we fail fast with PROXY_UNREACHABLE (503).
    const isVercelRelay = isRelayType((effectiveProxyConfig as { type?: string })?.type);
@@ -2955,7 +3221,7 @@ index 1582c04521..bc2badae8d 100644
    let unreachableProbe: Promise<boolean> | null = null;
    // Nested same-context call (the active proxyContext already IS this config):
    // skip the reachability probe and family pre-check — the outer scope already
-@@ -660,7 +726,9 @@ export async function runWithProxyContext(
+@@ -660,7 +781,9 @@ export async function runWithProxyContext(
          );
          return runDirect();
        }
@@ -2966,7 +3232,7 @@ index 1582c04521..bc2badae8d 100644
        // Fire the probe WITHOUT awaiting; dispatch optimistically below.
        unreachableProbe = isProxyReachable(resolvedProxyUrl);
      }
-@@ -714,6 +782,8 @@ export async function runWithProxyContext(
+@@ -714,6 +837,8 @@ export async function runWithProxyContext(
        if (sink) sink.proxy = effectiveProxyConfig;
      }
  
@@ -2975,26 +3241,56 @@ index 1582c04521..bc2badae8d 100644
      const requestPromise = Promise.resolve().then(() => fn());
      if (!unreachableProbe) return requestPromise;
  
-@@ -791,6 +861,8 @@ async function patchedFetchUnrecorded(
+@@ -791,6 +916,7 @@ async function patchedFetchUnrecorded(
    options: FetchWithDispatcherOptions = {},
    deps: ProxyFetchDeps = {}
  ) {
-+  const codexHttpScope = codexHttpFetches.get(options);
-+  if (codexHttpScope) codexHttpFetches.delete(options);
++  const codexHttpDispatch = codexHttpFetches.get(options);
    // Drop invisible characters (ZWSP, BOM, stray controls) a pasted key can carry;
    // undici would otherwise reject every request. Clean headers keep the same object.
    const cleanHeaders = options?.headers ? sanitizeHeaderValues(options.headers) : undefined;
-@@ -1158,6 +1230,9 @@ async function patchedFetchUnrecorded(
+@@ -830,6 +956,7 @@ async function patchedFetchUnrecorded(
+     const tlsStore = tlsFingerprintContext.getStore();
+     let tlsDirectFallback = false;
+     if (
++      (!codexHttpDispatch?.retrying || codexHttpDispatch.tls) &&
+       isTlsFingerprintEnabled() &&
+       activeTlsClient.available &&
+       tlsFingerprintProviderAllowed(tlsStore?.provider, false, targetUrl) &&
+@@ -846,6 +973,8 @@ async function patchedFetchUnrecorded(
+           sessionScope: tlsStore?.sessionScope,
+         });
+         if (tlsStore) tlsStore.used = true;
++        if (deferCodexTlsFirstByte(response, codexHttpDispatch)) return response;
+         return await guardTlsFirstByte(response);
+       } catch (error) {
++        if (codexHttpDispatch?.retrying) throw error;
+         if (isCallerAbort(error, getEffectiveSignal(input, options))) throw error;
+@@ -867,7 +996,10 @@ async function patchedFetchUnrecorded(
+         if (tlsStore) tlsStore.used = false;
+         tlsDirectFallback = true;
+       }
+     }
++    if (codexHttpDispatch?.retrying && codexHttpDispatch.tls) {
++      throw createCodexProxyEgressError("possibly_sent", true);
++    }
+     // Bun already provides a native fetch implementation with connection and
+     // stream handling. The custom undici dispatcher path is Node-oriented and
+     // can leave Bun server responses pending even though the upstream request
+@@ -1158,6 +1290,11 @@ async function patchedFetchUnrecorded(
      }
      throw lastRelayError;
    }
-+  const codexProxyScope = source === "context" ? codexHttpScope : undefined;
++  const codexProxyScope =
++    (source === "context" ? codexHttpDispatch?.proxyScope : undefined) ??
++    (codexHttpDispatch?.retrying ? { canRetry: false } : undefined);
 +  const signal = getEffectiveSignal(input, options);
 +  const hasNonReplayableProxyBody = requestHasNonReplayableBody(input, options);
  
    // The proxied TLS overlay is deliberately narrow: approved provider, exact
    // http(s) proxy, no relay/family pinning, and only options wreq can preserve.
-@@ -1171,36 +1246,64 @@ async function patchedFetchUnrecorded(
+@@ -1171,36 +1308,67 @@ async function patchedFetchUnrecorded(
++    (!codexHttpDispatch?.retrying || codexHttpDispatch.tls) &&
      isTlsRequestEligible(input, options) &&
      isWreqProxySupported(proxyUrl)
    ) {
@@ -3041,10 +3337,8 @@ index 1582c04521..bc2badae8d 100644
 +        const response = await tlsTransport.fetch(targetUrl, tlsOptions);
 +        receivedHeaders = true;
 +        tlsStore.used = true;
-+        if (codexProxyScope) {
-+          codexProxyScope.canRetry = false;
-+          recordProxiedSuccess(proxyUrl, targetUrl);
-+        }
++        if (codexProxyScope) recordProxiedSuccess(proxyUrl, targetUrl);
++        if (deferCodexTlsFirstByte(response, codexHttpDispatch)) return response;
 +        return await guardTlsFirstByte(response);
 +      } catch (error) {
 +        if (isCallerAbort(error, signal)) {
@@ -3065,6 +3359,7 @@ index 1582c04521..bc2badae8d 100644
 +          );
 +          continue;
 +        }
++        if (codexHttpDispatch?.retrying) throw error;
 +        const sessionHadCookies =
 +          !!error &&
 +          typeof error === "object" &&
@@ -3087,8 +3382,11 @@ index 1582c04521..bc2badae8d 100644
 -      if (tlsStore) tlsStore.used = false;
      }
    }
++  if (codexHttpDispatch?.retrying && codexHttpDispatch.tls) {
++    throw createCodexProxyEgressError("possibly_sent", true);
++  }
  
-@@ -1211,7 +1314,6 @@ async function patchedFetchUnrecorded(
+@@ -1211,7 +1379,6 @@ async function patchedFetchUnrecorded(
    // of killing all idle sockets after 1ms or surfacing a bare 502.
    const _undiciProxy =
      deps.undiciFetch ?? (undiciFetch as unknown as (...args: unknown[]) => Promise<Response>);
@@ -3096,7 +3394,7 @@ index 1582c04521..bc2badae8d 100644
    const maxProxyAttempts = hasNonReplayableProxyBody ? 1 : 2;
    let lastProxyError: unknown = null;
    for (let attempt = 0; attempt < maxProxyAttempts; attempt++) {
-@@ -1224,9 +1326,23 @@ async function patchedFetchUnrecorded(
+@@ -1224,9 +1391,23 @@ async function patchedFetchUnrecorded(
        recordProxiedSuccess(proxyUrl, targetUrl); // completed response, any status
        return response;
      } catch (error) {
@@ -10855,7 +11153,7 @@ new file mode 100644
 index 0000000000..c215d8d149
 --- /dev/null
 +++ b/tests/unit/codex-http-proxy-egress.test.ts
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,828 @@
 +import assert from "node:assert/strict";
 +import { setImmediate as nextTurn } from "node:timers/promises";
 +import test, { type TestContext } from "node:test";
@@ -10878,7 +11176,8 @@ index 0000000000..c215d8d149
 +const { isCodexProxyEgressError } = await import("../../open-sse/utils/codexProxyEgress.ts");
 +const { getConnectionLatencyStats } =
 +  await import("../../open-sse/services/connectionLatencyTracker.ts");
-+const { getProviderConnectionById } = await import("../../src/lib/db/providers.ts");
++const { createProviderConnection, getProviderConnectionById } =
++  await import("../../src/lib/db/providers.ts");
 +const { getCircuitBreaker } = await import("../../src/shared/utils/circuitBreaker.ts");
 +
 +const target = "https://chatgpt.com/backend-api/codex/responses";
@@ -11408,6 +11707,281 @@ index 0000000000..c215d8d149
 +  await blocked.text();
 +  assert.equal(attempts.length, 1, "model quota must prevent another upstream call");
 +});
++
++test("a socket failure after HTTP 200 does not prevent the next Codex WebSocket turn", async (t) => {
++  const bridgeSecret = "codex-body-socket-test";
++  const previous = process.env.OMNIROUTE_WS_BRIDGE_SECRET;
++  process.env.OMNIROUTE_WS_BRIDGE_SECRET = bridgeSecret;
++  t.after(() => {
++    if (previous === undefined) delete process.env.OMNIROUTE_WS_BRIDGE_SECRET;
++    else process.env.OMNIROUTE_WS_BRIDGE_SECRET = previous;
++  });
++  const { POST: postResponses } = await import("../../src/app/api/v1/responses/route.ts");
++  const { POST: postWsBridge } =
++    await import("../../src/app/api/internal/codex-responses-ws/route.ts");
++  const { getCodexWsLeaseConnectionId } = await import("../../src/sse/services/codexWsLease.ts");
++  const connection = await createProviderConnection({
++    provider: "codex",
++    authType: "oauth",
++    name: "codex-body-socket",
++    accessToken: "fixture-access-token",
++    isActive: true,
++    testStatus: "active",
++    providerSpecificData: { codexFingerprintMode: "off", quotaPreflightEnabled: false },
++  });
++  assert.ok(connection?.id);
++  await harness.settingsDb.setProxyForLevel("key", connection.id, proxy);
++  const beforeFailure = await accountState(connection.id);
++
++  let failUpstream: () => void = () => assert.fail("the upstream body was not opened");
++  const attempts = mockProxy(
++    t,
++    async () =>
++      new Response(
++        new ReadableStream<Uint8Array>({
++          start(controller) {
++            const delta = {
++              type: "response.output_text.delta",
++              item_id: "msg_1",
++              output_index: 0,
++              content_index: 0,
++              delta: "partial",
++            };
++            controller.enqueue(new TextEncoder().encode("data: " + JSON.stringify(delta) + "\n\n"));
++            failUpstream = () =>
++              controller.error(
++                new TypeError("terminated", { cause: socketError("UND_ERR_SOCKET") })
++              );
++          },
++        }),
++        { headers: { "Content-Type": "text/event-stream" } }
++      )
++  );
++  const response = await postResponses(
++    harness.buildRequest({
++      url: "http://localhost/v1/responses",
++      body: { model, input: "ping", stream: true },
++    })
++  );
++  if (!response.ok) assert.fail(await response.text());
++  assert.equal(response.status, 200);
++  assert.ok(response.body);
++  const reader = response.body.getReader();
++  const decoder = new TextDecoder();
++  let events = "";
++  while (!events.includes('"delta":"partial"')) {
++    const { value, done } = await reader.read();
++    assert.ok(!done, `expected the upstream delta before disconnect: ${events}`);
++    events += decoder.decode(value, { stream: true });
++  }
++  failUpstream();
++  while (!(await reader.read().catch(() => ({ done: true }))).done) {
++    // Drain the terminal SSE frame, if present.
++  }
++  reader.releaseLock();
++  const log = await harness.waitFor(async () => {
++    const latest = await harness.getLatestCallLog();
++    return latest?.status === 502 ? latest : null;
++  }, 5000);
++  assert.ok(log, "the request must still be logged as a 502");
++  assert.equal(attempts.length, 1, "an already-sent request must not be replayed");
++
++  const bridgeRequest = (body: Record<string, unknown>) =>
++    harness.buildRequest({
++      url: "http://localhost/api/internal/codex-responses-ws",
++      headers: { "x-omniroute-ws-bridge-secret": bridgeSecret },
++      body: { requestUrl: "http://localhost/v1/responses", headers: {}, ...body },
++    });
++  const newLeaseId = crypto.randomUUID();
++  const prepared = await postWsBridge(
++    bridgeRequest({
++      action: "prepare",
++      newLeaseId,
++      responseCreateRaw: JSON.stringify({ type: "response.create", model, input: "next turn" }),
++    })
++  );
++  assert.equal(prepared.status, 200, await prepared.text());
++  try {
++    assert.equal(getCodexWsLeaseConnectionId(newLeaseId), connection.id);
++    assert.deepEqual(await accountState(connection.id), beforeFailure);
++  } finally {
++    await postWsBridge(bridgeRequest({ action: "release", leaseId: newLeaseId }));
++  }
++});
++
++function earlySocketDrop(t: TestContext, dropped: () => void): Response {
++  const encoder = new TextEncoder();
++  let sent = false;
++  return new Response(
++    new ReadableStream<Uint8Array>({
++      pull(controller) {
++        if (!sent) {
++          sent = true;
++          controller.enqueue(
++            encoder.encode(
++              ": keep-alive\n\n" +
++                'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_discarded","status":"in_progress"}}\n\n' +
++                'event: response.in_progress\ndata: {"type":"response.in_progress","response":{"id":"resp_discarded","status":"in_progress"}}\n\n'
++            )
++          );
++          return;
++        }
++        t.mock.timers.enable({ apis: ["setTimeout"] });
++        controller.error(new TypeError("terminated", { cause: socketError("UND_ERR_SOCKET") }));
++        dropped();
++      },
++    }),
++    { status: 200, headers: { "Content-Type": "text/event-stream" } }
++  );
++}
++
++function recoveredCodexStream(): Response {
++  const events = [
++    { type: "response.created", response: { id: "resp_recovered", status: "in_progress" } },
++    {
++      type: "response.output_text.delta",
++      item_id: "msg_1",
++      output_index: 0,
++      content_index: 0,
++      delta: "recovered",
++    },
++    {
++      type: "response.completed",
++      response: {
++        id: "resp_recovered",
++        status: "completed",
++        output: [
++          {
++            id: "msg_1",
++            type: "message",
++            role: "assistant",
++            status: "completed",
++            content: [{ type: "output_text", text: "recovered", annotations: [] }],
++          },
++        ],
++      },
++    },
++  ];
++  return new Response(
++    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
++    {
++      status: 200,
++      headers: { "Content-Type": "text/event-stream" },
++    }
++  );
++}
++
++test(
++  "Codex retries a lifecycle-only HTTP SSE socket drop after exactly 3000 ms on the same raw POST",
++  { timeout: 10_000 },
++  async (t) => {
++    const dropped = Promise.withResolvers<void>();
++    const attempts = mockProxy(t, async () =>
++      attempts.length === 1 ? earlySocketDrop(t, dropped.resolve) : recoveredCodexStream()
++    );
++    // Consume the body as well as awaiting headers: implementations may expose
++    // the response only after buffering, or delay body consumption until read().
++    const pending = httpPost().then(async (response) => ({
++      status: response.status,
++      text: await response.text(),
++    }));
++    await Promise.race([dropped.promise, pending.then(() => assert.fail("no early socket drop"))]);
++    await nextTurn();
++    t.mock.timers.tick(2999);
++    await nextTurn();
++    assert.equal(attempts.length, 1);
++    t.mock.timers.tick(1);
++    await nextTurn();
++    assert.equal(attempts.length, 2);
++    t.mock.timers.reset();
++    const result = await pending;
++    assert.equal(result.status, 200);
++    assert.match(result.text, /recovered/);
++    assert.doesNotMatch(result.text, /resp_discarded/);
++    assert.equal(attempts[0].proxyUrl, attempts[1].proxyUrl);
++    assert.equal(attempts[0].options.method, "POST");
++    assert.equal(attempts[1].options.method, "POST");
++    assert.equal(attempts[0].options.body, JSON.stringify({ input: "ping" }));
++    assert.equal(attempts[1].options.body, attempts[0].options.body);
++  }
++);
++
++for (const stream of [false, true]) {
++  test(
++    `two lifecycle-only HTTP SSE socket drops exhaust the shared retry without changing account health (stream=${stream})`,
++    { timeout: 60_000 },
++    async (t) => {
++      const connectionId = await seedProxiedConnection();
++      const before = await accountState(connectionId);
++      const dropped = Promise.withResolvers<void>();
++      let drops = 0;
++      const attempts = mockProxy(t, async () => {
++        if (attempts.length > 2) return recoveredCodexStream();
++        // Only the first failure enables the fake timer; it remains enabled until
++        // the second send has started.
++        if (attempts.length === 1) return earlySocketDrop(t, dropped.resolve);
++        const encoder = new TextEncoder();
++        let sent = false;
++        return new Response(
++          new ReadableStream<Uint8Array>({
++            pull(controller) {
++              if (!sent) {
++                sent = true;
++                controller.enqueue(
++                  encoder.encode(
++                    ': heartbeat\n\nevent: response.created\ndata: {"type":"response.created","response":{"id":"resp_second","status":"in_progress"}}\n\n'
++                  )
++                );
++              } else {
++                drops++;
++                controller.error(
++                  new TypeError("terminated", { cause: socketError("UND_ERR_SOCKET") })
++                );
++              }
++            },
++          }),
++          { status: 200, headers: { "Content-Type": "text/event-stream" } }
++        );
++      });
++      const pending = harness.handleChat(chatRequest(stream));
++      await Promise.race([
++        dropped.promise,
++        pending.then(() => assert.fail("no early socket drop")),
++      ]);
++      await nextTurn();
++      t.mock.timers.tick(2999);
++      await nextTurn();
++      assert.equal(attempts.length, 1);
++      t.mock.timers.tick(1);
++      await nextTurn();
++      assert.equal(attempts.length, 2);
++      t.mock.timers.reset();
++      const response = await pending;
++      assert.equal(drops, 1);
++      assert.equal(response.status, 502);
++      assert.equal(response.headers.get("x-omniroute-selected-connection-id"), connectionId);
++      assert.equal((await response.json()).error.code, "proxy_egress_unreachable");
++      assert.equal(attempts.length, 2);
++      assert.equal(attempts[0].proxyUrl, attempts[1].proxyUrl);
++      assert.equal(attempts[0].options.method, "POST");
++      assert.equal(attempts[1].options.method, "POST");
++      assert.equal(attempts[0].options.body, attempts[1].options.body);
++      assert.deepEqual(await accountState(connectionId), before);
++      assert.equal(getConnectionLatencyStats(connectionId).samples, 0);
++      assert.equal(getCircuitBreaker("codex").getStatus().failureCount, 0);
++
++      const next = await harness.handleChat(chatRequest(false));
++      assert.equal(next.status, 200, await next.clone().text());
++      assert.equal(next.headers.get("x-omniroute-selected-connection-id"), connectionId);
++      await next.text();
++      assert.equal(
++        attempts.length,
++        3,
++        "the same account remains available for a subsequent request"
++      );
++    }
++  );
++}
 diff --git a/tests/unit/codex-image-input-admission.test.ts b/tests/unit/codex-image-input-admission.test.ts
 new file mode 100644
 index 0000000000..c55404dd0c

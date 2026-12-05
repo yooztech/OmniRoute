@@ -363,6 +363,7 @@
             "--test-concurrency=2",
             "tests/unit/12695-transient-backend-retry.test.ts",
             "tests/unit/stream-recovery.test.ts",
+            "tests/unit/stream-transport-cause.test.ts",
             "tests/unit/chatcore-stream-finalize.test.ts",
             "tests/unit/responses-continuation-store.test.ts",
             "tests/unit/db/responses-replay-state.test.ts",
