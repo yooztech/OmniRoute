@@ -170,10 +170,10 @@
         }
       ]
     },
-    "0004-fix-agy-share-argon-gemini-quota.patch": {
+    "0004-fix-codebuddy-alternative-quota-balances.patch": {
       "regression": [
         {
-          "name": "agy-shared-gemini-pool-regression",
+          "name": "codebuddy-alternative-quota-balances",
           "argv": [
             "node",
             "--import",
@@ -184,10 +184,8 @@
             "./tests/_setup/isolateDataDir.ts",
             "--test",
             "--test-force-exit",
-            "tests/unit/agy-family-not-connection-cooldown.test.ts",
-            "tests/unit/services/antigravityArgonEligibility.test.ts",
-            "tests/unit/services/antigravityWeeklyQuota.test.ts",
-            "tests/unit/quota-cache-argon-isolation.test.ts"
+            "--test-name-pattern=CodeBuddy can spend either balance",
+            "tests/unit/combo/quota-weighted-strategy.test.ts"
           ],
           "env": {
             "DISABLE_SQLITE_AUTO_BACKUP": "true"
@@ -196,7 +194,7 @@
       ],
       "related": [
         {
-          "name": "agy-quota-window-and-availability-scopes",
+          "name": "codebuddy-quota-routing-and-preflight",
           "argv": [
             "node",
             "--import",
@@ -207,30 +205,12 @@
             "./tests/_setup/isolateDataDir.ts",
             "--test",
             "--test-force-exit",
-            "tests/unit/services/antigravityQuotaFamily.test.ts",
             "tests/unit/generic-quota-fetcher.test.ts",
-            "tests/unit/rate-limit-long-body-retry-lockout.test.ts",
-            "tests/unit/antigravity-429-quota-cooldown.test.ts",
-            "tests/unit/quota-availability-saved-family.test.ts",
-            "tests/unit/combo/quota-weighted-strategy.test.ts",
-            "tests/unit/quota-availability-family-pools.test.ts",
-            "tests/unit/antigravity-family-auto-sync-default.test.ts",
-            "tests/unit/antigravity-family-cooldown-reader.test.ts",
-            "tests/unit/reset-aware-request-scope-12600.test.ts"
+            "tests/unit/combo/quota-weighted-strategy.test.ts"
           ],
           "env": {
             "DISABLE_SQLITE_AUTO_BACKUP": "true"
           }
-        },
-        {
-          "name": "agy-quota-family-vitest",
-          "argv": [
-            "node",
-            "./node_modules/vitest/vitest.mjs",
-            "run",
-            "open-sse/services/__tests__/antigravity-quota-family.test.ts",
-            "--maxWorkers=1"
-          ]
         }
       ]
     },

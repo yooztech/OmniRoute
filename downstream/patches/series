@@ -1,7 +1,7 @@
 0001-fix-codex-honor-disabled-cooldown-for-transient-429s.patch
 0002-fix-authz-preserve-empty-proxy-hop-boundary.patch
 0003-feat-logs-show-request-intent-badges.patch
-0004-fix-agy-share-argon-gemini-quota.patch
+0004-fix-codebuddy-alternative-quota-balances.patch
 0005-feat-refresh-and-test-after-quota-reset.patch
 0006-fix-codex-ws-lifecycle-diagnostics.patch
 0007-feat-codex-http-request-zstd.patch

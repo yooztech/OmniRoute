@@ -1,0 +1,342 @@
+Subject: [PATCH] fix(quota): keep CodeBuddy accounts with a spendable balance
+
+Monthly allowances and paid packs are alternative balances. Keep the
+individual meters and cutoff policies, but only exclude an account
+when no balance can serve it.
+
+diff --git a/open-sse/services/codebuddyQuotaPolicy.ts b/open-sse/services/codebuddyQuotaPolicy.ts
+new file mode 100644
+index 0000000..5081e6e
+--- /dev/null
++++ b/open-sse/services/codebuddyQuotaPolicy.ts
+@@ -0,0 +1,4 @@
++/** CodeBuddy's periodic allowance and paid packs are alternative credit balances. */
++export function hasAlternativeQuotaBuckets(provider: string | null | undefined): boolean {
++  return provider === "codebuddy-cn" || provider === "codebuddy-intl";
++}
+diff --git a/open-sse/services/genericQuotaFetcher.ts b/open-sse/services/genericQuotaFetcher.ts
+index 460355b..0a38a36 100644
+--- a/open-sse/services/genericQuotaFetcher.ts
++++ b/open-sse/services/genericQuotaFetcher.ts
+@@ -18,6 +18,7 @@
+ 
+ import { toNumberOrNull } from "../utils/numeric.ts";
+ 
++import { hasAlternativeQuotaBuckets } from "./codebuddyQuotaPolicy.ts";
+ import { hasOllamaPurchasedCredits } from "./ollamaPurchasedCredits.ts";
+ import type { getUsageForProvider } from "./usage.ts";
+ import { USAGE_FETCHER_PROVIDERS } from "./usage/fetcherProviders.ts";
+@@ -324,8 +325,15 @@ export function convertUsageToQuotaInfo(
+       : windows;
+   if (Object.keys(providerScopedWindows).length === 0) return null;
+ 
+-  const normalized = normalizeQuotaWindows(providerScopedWindows, context);
+-  const { percentUsed, resetAt } = aggregateGroupedQuotaValues(providerScopedWindows);
++  const alternativeWindows = hasAlternativeQuotaBuckets(context.provider);
++  const normalized = alternativeWindows
++    ? {}
++    : normalizeQuotaWindows(providerScopedWindows, context);
++  const { percentUsed, resetAt } = alternativeWindows
++    ? Object.values(providerScopedWindows).reduce((best, window) =>
++        window.percentUsed < best.percentUsed ? window : best
++      )
++    : aggregateGroupedQuotaValues(providerScopedWindows);
+   const bootstrap = usageRecord.bootstrap as Record<string, unknown> | null | undefined;
+   const plan = [
+     bootstrap?.user_rate_limit_tier,
+@@ -343,6 +351,7 @@ export function convertUsageToQuotaInfo(
+     percentUsed,
+     resetAt,
+     windows: providerScopedWindows,
++    ...(alternativeWindows ? { alternativeWindows } : {}),
+     ...normalized,
+     limitReached: percentUsed >= 1 - 1e-9,
+   };
+diff --git a/open-sse/services/combo/quotaScoring.ts b/open-sse/services/combo/quotaScoring.ts
+index 653ef17..9afdbbc 100644
+--- a/open-sse/services/combo/quotaScoring.ts
++++ b/open-sse/services/combo/quotaScoring.ts
+@@ -333,9 +333,10 @@ function scoreQuotaWindow(
+  */
+ function resolveWindowRemaining(quota: Record<string, unknown>) {
+   const overallPercentUsed = clamp01(finiteNumberOrNull(quota.percentUsed) ?? 0.5);
+-  const sessionWindow = resolveQuotaWindowByName(quota, "session");
+-  const weeklyWindow = resolveQuotaWindowByName(quota, "weekly");
+-  const monthlyWindow = resolveQuotaWindowByName(quota, "monthly");
++  const alternative = quota.alternativeWindows === true;
++  const sessionWindow = !alternative ? resolveQuotaWindowByName(quota, "session") : null;
++  const weeklyWindow = !alternative ? resolveQuotaWindowByName(quota, "weekly") : null;
++  const monthlyWindow = !alternative ? resolveQuotaWindowByName(quota, "monthly") : null;
+   return {
+     sessionWindow,
+     weeklyWindow,
+diff --git a/open-sse/services/combo/quotaPaceScoring.ts b/open-sse/services/combo/quotaPaceScoring.ts
+index 9f199e3..cad1711 100644
+--- a/open-sse/services/combo/quotaPaceScoring.ts
++++ b/open-sse/services/combo/quotaPaceScoring.ts
+@@ -107,6 +107,14 @@ export function scoreQuotaPace(
+   if (!isRecord(quota)) return { score: 1 / UNKNOWN_RESET_HOURS };
+   if (quota.limitReached === true) return { score: 0 };
+ 
++  if (quota.alternativeWindows === true) {
++    const resetMs = parseResetTimeMs(typeof quota.resetAt === "string" ? quota.resetAt : null);
++    const hours = Number.isFinite(resetMs)
++      ? Math.max(1, (resetMs - nowMs) / HOUR_MS)
++      : UNKNOWN_RESET_HOURS;
++    return { score: getResetAwareRemainingPercent(quota) / (100 * hours) };
++  }
++
+   const windows = resolvePaceWindows(quota);
+   let outer: PaceWindow | null = null;
+   for (const window of windows) {
+diff --git a/src/domain/quotaCache.ts b/src/domain/quotaCache.ts
+index dd8005d..29cc123 100644
+--- a/src/domain/quotaCache.ts
++++ b/src/domain/quotaCache.ts
+@@ -16,6 +16,7 @@
+  * @module domain/quotaCache
+  */
+ 
++import { hasAlternativeQuotaBuckets } from "@omniroute/open-sse/services/codebuddyQuotaPolicy.ts";
+ import { hasOllamaPurchasedCredits } from "@omniroute/open-sse/services/ollamaPurchasedCredits.ts";
+ import { getCachedProviderConnectionById } from "@/lib/db/readCache";
+ import { resolveProxyForConnection } from "@/lib/db/settings";
+@@ -221,7 +222,10 @@ function resolveQuotaWindow(
+-function normalizeQuotas(rawQuotas: Record<string, unknown>): Record<string, QuotaInfo> {
++function normalizeQuotas(
++  rawQuotas: Record<string, unknown>,
++  preservePrecision = false
++): Record<string, QuotaInfo> {
+   const result: Record<string, QuotaInfo> = {};
+   for (const [key, q] of Object.entries(rawQuotas)) {
+     if (q && typeof q === "object") {
+       const quota = q as Record<string, unknown>;
+       const windowSeconds =
+         typeof quota.windowSeconds === "number" && Number.isFinite(quota.windowSeconds)
+@@ -232,9 +236,11 @@ function normalizeQuotas(rawQuotas: Record<string, unknown>): Record<string, QuotaInfo> {
+       const percentage = safePercentage(quota.remainingPercentage);
+       const total = safePercentage(quota.total);
+       const used = quota.used == null ? 0 : safePercentage(quota.used);
+-      const boundedPercentage =
+-        total !== undefined && total > 0 && used !== undefined
+-          ? Math.round(((total - used) / total) * 100)
+-          : undefined;
++      const fromAmounts =
++        total !== undefined && total > 0 && used !== undefined
++          ? ((total - used) / total) * 100
++          : undefined;
++      const boundedPercentage =
++        fromAmounts === undefined || preservePrecision ? fromAmounts : Math.round(fromAmounts);
+       const fractionReported =
+         quota.fractionReported !== false &&
+@@ -265,5 +271,5 @@
+ export function normalizeConnectionQuotas(rawQuotas: Record<string, unknown>, provider: string) {
+-  const quotas = normalizeQuotas(rawQuotas);
++  const quotas = normalizeQuotas(rawQuotas, hasAlternativeQuotaBuckets(provider));
+   // Preserve unknown aggregate headroom through snapshots; raw usage retains the plan fraction.
+   if (hasOllamaPurchasedCredits({ quotas: rawQuotas }, provider)) {
+     for (const quota of Object.values(quotas)) quota.fractionReported = false;
+@@ -1133,7 +1139,7 @@ export function getQuotaWeightedRemainingPercent(
+     .filter((quota) => quota && quota.fractionReported !== false)
+     .map((quota) => clampPercent(quota.remainingPercentage));
+   if (remaining.length === 0) return null;
+-  return Math.min(...remaining);
++  return hasAlternativeQuotaBuckets(provider) ? Math.max(...remaining) : Math.min(...remaining);
+ }
+ 
+ /** Epoch-ms of the observation backing this connection's snapshot, if any. */
+diff --git a/open-sse/services/quotaPreflight.ts b/open-sse/services/quotaPreflight.ts
+index feffb97..8c68614 100644
+--- a/open-sse/services/quotaPreflight.ts
++++ b/open-sse/services/quotaPreflight.ts
+@@ -31,6 +31,7 @@ import {
+   isCodexPaidCreditsEnabled,
+   type CodexPaidCredits,
+ } from "@/lib/providers/codexPaidCredits";
++import { hasAlternativeQuotaBuckets } from "./codebuddyQuotaPolicy.ts";
+ import { filterCodexQuotaWindows } from "./codexQuotaWindowPolicy.ts";
+ import {
+   fetchNewApiAggregatorQuota,
+@@ -67,7 +68,9 @@ export interface QuotaInfo {
+   plan?: string;
+   used: number;
+   total: number;
+-  /** Worst-case percentUsed across all known windows (legacy, single-signal). */
++  /** Alternative balances (e.g. plan allowance and paid credits), not simultaneous limits. */
++  alternativeWindows?: boolean;
++  /** Effective percent used; the tightest limit unless balances are alternatives. */
+   percentUsed: number;
+   resetAt?: string | null;
+   /**
+@@ -317,12 +320,17 @@ function evaluateQuotaGroup(
+ }
+ 
+ export function groupQuotaWindowsByBase(
+-  windows: NonNullable<QuotaInfo["windows"]>
++  windows: NonNullable<QuotaInfo["windows"]>,
++  alternative = false
+ ): Map<string, Array<[string, QuotaWindowInfo]>> {
+   const groups = new Map<string, Array<[string, QuotaWindowInfo]>>();
+   for (const [windowName, windowInfo] of Object.entries(windows)) {
+     if (!Number.isFinite(windowInfo.percentUsed)) continue;
+-    const base = windowName.endsWith("_freetrial") ? windowName.slice(0, -10) : windowName;
++    const base = alternative
++      ? "alternative"
++      : windowName.endsWith("_freetrial")
++        ? windowName.slice(0, -10)
++        : windowName;
+     const list = groups.get(base);
+     if (list) list.push([windowName, windowInfo]);
+     else groups.set(base, [[windowName, windowInfo]]);
+@@ -332,9 +340,10 @@ export function groupQuotaWindowsByBase(
+ 
+ function quotaWindowCutoffResult(
+   windows: NonNullable<QuotaInfo["windows"]>,
+-  thresholds?: PreflightQuotaThresholds
++  thresholds?: PreflightQuotaThresholds,
++  alternative = false
+ ): PreflightQuotaResult | null {
+-  const groups = groupQuotaWindowsByBase(windows);
++  const groups = groupQuotaWindowsByBase(windows, alternative);
+   if (groups.size === 0) return null;
+ 
+   let worstExhaustedPercent = 0;
+@@ -416,7 +425,11 @@ function windowedQuotaCutoffResult(
+   if (!windows || Object.keys(windows).length === 0) return null;
+ 
+   const scopedWindows = windowsForScope(windows, scope);
+-  const cutoff = quotaWindowCutoffResult(scopedWindows, thresholds);
++  const cutoff = quotaWindowCutoffResult(
++    scopedWindows,
++    thresholds,
++    quota.alternativeWindows === true || hasAlternativeQuotaBuckets(scope?.provider)
++  );
+   if (cutoff) return cutoff;
+   if (isAntigravityQuotaProvider(scope?.provider ?? null) && scope?.requestedModel) {
+     return { proceed: true, quotaPercent: quota.percentUsed };
+@@ -434,9 +447,10 @@ function windowedQuotaCutoffResult(
+  */
+ function configuredCurrentWindows(
+   windows: NonNullable<QuotaInfo["windows"]>,
+-  configured: (window: string | null) => boolean
++  configured: (window: string | null) => boolean,
++  alternative: boolean
+ ): NonNullable<QuotaInfo["windows"]> {
+-  const groups = groupQuotaWindowsByBase(windows);
++  const groups = groupQuotaWindowsByBase(windows, alternative);
+   const selected: NonNullable<QuotaInfo["windows"]> = {};
+   for (const entries of groups.values()) {
+     if (!entries.some(([name]) => configured(name))) continue;
+@@ -459,9 +473,12 @@ function healthyQuotaCutoffResult(
+   const windows = quota.windows;
+   if (windows && Object.keys(windows).length > 0) {
+     const scoped = windowsForScope(windows, scope);
++    const alternative =
++      quota.alternativeWindows === true || hasAlternativeQuotaBuckets(scope?.provider);
+     const cutoff = quotaWindowCutoffResult(
+-      configuredCurrentWindows(scoped, configured),
+-      thresholds
++      configuredCurrentWindows(scoped, configured, alternative),
++      thresholds,
++      alternative
+     );
+     return cutoff ?? { proceed: true, quotaPercent: quota.percentUsed };
+   }
+diff --git a/src/lib/usage/availabilityWindows.ts b/src/lib/usage/availabilityWindows.ts
+index d20893e..246de44 100644
+--- a/src/lib/usage/availabilityWindows.ts
++++ b/src/lib/usage/availabilityWindows.ts
+@@ -6,6 +6,7 @@ import {
+   type QuotaCutoffScope,
+   type PreflightQuotaThresholds,
+ } from "@omniroute/open-sse/services/quotaPreflight.ts";
++import { hasAlternativeQuotaBuckets } from "@omniroute/open-sse/services/codebuddyQuotaPolicy.ts";
+ import { selectAntigravityQuotaWindowNames } from "@omniroute/open-sse/services/antigravityQuotaFamily.ts";
+ import { getCodexQuotaWindowFilterForModel } from "@omniroute/open-sse/config/codexQuotaScopes.ts";
+ import { claudeQuotaMatchesModel } from "@omniroute/open-sse/services/usage/claudeQuota.ts";
+@@ -19,7 +20,10 @@ export function cutoffBlockingWindows(
+   scope: QuotaCutoffScope
+ ) {
+   if (!quota?.windows) return [];
+-  const groups = groupQuotaWindowsByBase(windowsForScope(quota.windows, scope));
++  const groups = groupQuotaWindowsByBase(
++    windowsForScope(quota.windows, scope),
++    quota.alternativeWindows === true || hasAlternativeQuotaBuckets(scope.provider)
++  );
+   return [...groups.values()].flatMap((entries) => {
+     const result = evaluateQuotaCutoff(
+       { ...quota, limitReached: false, windows: Object.fromEntries(entries) },
+@@ -65,7 +69,8 @@ export function exhaustedBlockingWindows(
+   });
+   const state = getRequestQuotaCacheState();
+   const groups = groupQuotaWindowsByBase(
+-    Object.fromEntries([...names, ...modelNames].map((name) => [name, { percentUsed: 0 }]))
++    Object.fromEntries([...names, ...modelNames].map((name) => [name, { percentUsed: 0 }])),
++    hasAlternativeQuotaBuckets(provider)
+   );
+   try {
+     // Ask the same request predicate about each applicable constraint, including Claude's
+diff --git a/tests/unit/combo/quota-weighted-strategy.test.ts b/tests/unit/combo/quota-weighted-strategy.test.ts
+index c2174f4..eb40b7d 100644
+--- a/tests/unit/combo/quota-weighted-strategy.test.ts
++++ b/tests/unit/combo/quota-weighted-strategy.test.ts
+@@ -19,7 +19,8 @@ const { invalidateDbCache } = await import("../../../src/lib/db/readCache.ts");
+ const quotaCache = await import("../../../src/domain/quotaCache.ts");
+ const { getResetAwareRemainingPercent, resolveResetAwareConfig, scoreResetAwareQuota } =
+   await import("../../../open-sse/services/combo/quotaScoring.ts");
+-const { registerQuotaFetcher } = await import("../../../open-sse/services/quotaPreflight.ts");
++const { evaluateQuotaCutoff, registerQuotaFetcher } =
++  await import("../../../open-sse/services/quotaPreflight.ts");
+ const { convertUsageToQuotaInfo } =
+   await import("../../../open-sse/services/genericQuotaFetcher.ts");
+ const { expandTargetsByQuotaAwareConnections, orderTargetsByQuotaWeighted, pickWeightedIndex } =
+@@ -1214,3 +1215,49 @@ test("quota-share sticky pin transfers the inflight slot to the pinned account",
+   assert.equal(getInflight(pinned), 0);
+   assert.equal(getInflight(drawn), 0);
+ });
++
++for (const scoring of ["leftover", "pace"] as const) {
++  test(`quota-weighted ${scoring}: CodeBuddy can spend either balance but not two empty balances`, async () => {
++    const provider = "codebuddy-cn";
++    const model = "deepseek-v4.1-flash";
++    const competitorId = randomUUID();
++    const competitor = makeTarget("codex", competitorId, model);
++    registerQuotaFetcher("codex", async () => quotaAt(0.5));
++    const scope = { provider, requestedModel: `${provider}/${model}` };
++    for (const [monthlyUsed, paidUsed, remaining] of [
++      [6.13, 5000, 98.774],
++      [500, 1000, 80],
++      [500, 5000, 0],
++    ]) {
++      const usage = {
++        quotas: {
++          Monthly: { used: monthlyUsed, total: 500, resetAt: iso(24 * 86_400_000) },
++          "Bonus Pack 1": { used: paidUsed, total: 5000, resetAt: iso(108 * 86_400_000) },
++        },
++      };
++      const quota = convertUsageToQuotaInfo(usage, scope);
++      assert.equal(evaluateQuotaCutoff(quota, undefined, scope).proceed, remaining > 0);
++      const freshId = randomUUID();
++      const candidate = makeTarget(provider, freshId, model);
++      registerQuotaFetcher(provider, async () => quota);
++      quotaCache.setQuotaCache(freshId, provider, usage.quotas);
++      assert.ok(
++        Math.abs(
++          quotaCache.getQuotaWeightedRemainingPercent(freshId, scope.requestedModel)! - remaining
++        ) < 1e-6
++      );
++      _setSecureRandomFloatSource(() => 0);
++      const ordered = await orderTargetsByQuotaWeighted(
++        [candidate, competitor],
++        `codebuddy-${freshId}`,
++        { quotaWeightedScoring: scoring },
++        {}
++      );
++      assert.equal(ordered[0]?.connectionId, remaining > 0 ? freshId : competitorId);
++      assert.equal(
++        ordered.some((entry) => entry.connectionId === freshId),
++        remaining > 0
++      );
++    }
++  });
++}
