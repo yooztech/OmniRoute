@@ -261,11 +261,32 @@ test("reversed dependent patches fail and remove the incomplete output", async (
 
 test("malformed patches fail rather than silently producing a build context", async (t) => {
   const f = await fixture(t);
-  await writeFile(path.join(f.patches, "bad.patch"), "not a mail patch\n");
+  const mail = await readFile(path.join(f.patches, "2.patch"), "utf8");
+  await writeFile(
+    path.join(f.patches, "bad.patch"),
+    mail.replace(/^diff --git.*$/m, "diff --git a/absent.ts b/absent.ts")
+  );
   await f.series("2.patch\nbad.patch\n");
   const result = f.run();
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /git am failed/);
+  await assert.rejects(access(f.output), { code: "ENOENT" });
+});
+
+test("patches without a mail identity are rejected before any fetch or checkout", async (t) => {
+  const f = await fixture(t);
+  const diff = command("git", ["format-patch", "-1", "--stdout"], f.source)
+    .split(/\r?\n/)
+    .slice(4)
+    .join("\n");
+  await writeFile(
+    path.join(f.patches, "headerless.patch"),
+    `Subject: [PATCH] headerless\n\nNo identity header.\n${diff}\n`
+  );
+  await f.series("headerless.patch\n");
+  const result = f.run();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /missing a usable From: identity header/);
   await assert.rejects(access(f.output), { code: "ENOENT" });
 });
 

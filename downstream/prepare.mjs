@@ -164,6 +164,13 @@ export async function prepare({ output, commit, config: configPath = defaultConf
     }
     patches.push(patch);
   }
+  // git am commits with the patch's own identity; a missing header leaves the
+  // author empty and aborts the whole candidate after the fetch.
+  for (const [index, patch] of patches.entries()) {
+    const header = (await readFile(patch, "utf8")).split(/\r?\n\r?\n/, 1)[0];
+    if (!/^From:[ \t]*\S.*<[^<>\r\n]+>/m.test(header))
+      throw new Error(`Patch is missing a usable From: identity header: ${series[index]}`);
+  }
 
   // mkdir is deliberately exclusive: even a competing creator must not be overwritten.
   await mkdir(destination);
