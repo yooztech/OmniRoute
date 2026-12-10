@@ -370,7 +370,10 @@
             "tests/unit/sse-auth-codex-account-pool.test.ts",
             "tests/unit/responses-ws-proxy-turn-timing.test.mjs",
             "tests/unit/responses-ws-proxy-multi-turn-history.test.ts"
-          ]
+          ],
+          "env": {
+            "CATALOG_BUILD_TIMEOUT_MS": "30000"
+          }
         }
       ]
     },
@@ -450,7 +453,10 @@
             "--test",
             "--test-force-exit",
             "tests/unit/codex-discovered-reasoning.test.ts"
-          ]
+          ],
+          "env": {
+            "CATALOG_BUILD_TIMEOUT_MS": "30000"
+          }
         }
       ]
     }
