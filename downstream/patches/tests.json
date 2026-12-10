@@ -453,10 +453,7 @@
             "--test",
             "--test-force-exit",
             "tests/unit/codex-discovered-reasoning.test.ts"
-          ],
-          "env": {
-            "CATALOG_BUILD_TIMEOUT_MS": "30000"
-          }
+          ]
         }
       ]
     }
