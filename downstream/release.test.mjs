@@ -23,6 +23,7 @@ async function fixture(t, failCoverage = false) {
     patches = path.join(root, "patches"),
     bin = path.join(root, "bin");
   await Promise.all([mkdir(repo), mkdir(patches), mkdir(bin)]);
+  await writeFile(path.join(bin, "package.json"), '{"type":"commonjs"}');
   git(repo, "-c", "init.templateDir=", "init", "--quiet");
   git(repo, "config", "user.name", "Test");
   git(repo, "config", "user.email", "test@example.invalid");
@@ -41,7 +42,9 @@ async function fixture(t, failCoverage = false) {
       version: pkg.version,
       lockfileVersion: 3,
       requires: true,
-      packages: { "": { name: pkg.name, version: pkg.version, hasInstallScript: true } },
+      packages: {
+        "": { name: pkg.name, version: pkg.version, hasInstallScript: true },
+      },
     })
   );
   await writeFile(
@@ -76,7 +79,10 @@ async function fixture(t, failCoverage = false) {
           {
             name: "related",
             argv: ["node", "--test", "related.cjs"],
-            env: { INITIAL_PASSWORD: "fixture-password", DATA_DIR: "fixture-data" },
+            env: {
+              INITIAL_PASSWORD: "fixture-password",
+              DATA_DIR: "fixture-data",
+            },
           },
         ],
       },
@@ -98,13 +104,21 @@ async function fixture(t, failCoverage = false) {
   const state = path.join(root, "docker-state");
   await mkdir(state);
   const docker = path.join(bin, "docker");
+  const skopeo = path.join(bin, "skopeo");
+  const unrelatedTags = {
+    "ghcr.io/example/app:1.2.3-fork.1": "sha256:historical",
+    "omniroute-release-local:another-batch": "sha256:concurrent",
+    "other/repository:keep": "sha256:unrelated",
+  };
+  await writeFile(path.join(state, "tags.json"), JSON.stringify(unrelatedTags));
   await writeFile(
     docker,
     `#!/usr/bin/env node
 const fs = require('fs'), path = require('path');
 const a = process.argv.slice(2), dir = process.env.DOCKER_STATE;
 const file = name => path.join(dir, name);
-const registry = () => fs.existsSync(file('registry.json')) ? JSON.parse(fs.readFileSync(file('registry.json'))) : [];
+const tags = () => JSON.parse(fs.readFileSync(file('tags.json')));
+const saveTags = images => fs.writeFileSync(file('tags.json'), JSON.stringify(images));
 if (process.env.GHCR_TOKEN) process.exit(10);
 if (a[0] === 'buildx' && process.env.WAIT_BUILD === 'ignore') {
   require('child_process').spawn(process.execPath, ['-e', \`const fs=require('fs'); process.on('SIGINT',()=>{}); process.on('SIGTERM',()=>{}); fs.writeFileSync(process.env.DOCKER_STATE+'/ready','yes'); setTimeout(()=>fs.writeFileSync(process.env.DOCKER_STATE+'/leaked','yes'),2000); setInterval(()=>{},1000);\`], { stdio: 'inherit' });
@@ -118,18 +132,71 @@ if (a[0] === 'buildx' && process.env.WAIT_BUILD === '1') {
   child.on('exit', () => process.exit(0));
   return;
 }
-if (a[0] === 'buildx') fs.writeFileSync(file('image'), 'loaded');
-if (a[0] === 'image') { if (!fs.existsSync(file('image'))) process.exit(2); console.log('sha256:fixture'); }
+if (a[0] === 'context' && a[1] === 'inspect') console.log('unix:///fixture.sock');
+if (a[0] === 'buildx') {
+  const images = tags();
+  for (let i = 0; i < a.length; i++) if (a[i] === '--tag') {
+    const tag = a[i+1];
+    if (tag.startsWith('omniroute-release-local:') && !a.includes('io.omniroute.downstream.local-release=' + tag)) process.exit(7);
+    images[tag] = 'sha256:fixture';
+  }
+  saveTags(images);
+  fs.writeFileSync(file('image'), 'loaded');
+}
+if (a[0] === 'image' && a[1] === 'inspect') {
+  const id = tags()[a.at(-1)];
+  if (!id) process.exit(2);
+  console.log(id);
+}
+if (a[0] === 'image' && a[1] === 'rm') {
+  const localTag = a.at(-1);
+  const images = tags();
+  const registry = JSON.parse(fs.readFileSync(file('registry.json')));
+  if (a.length !== 4 || a[2] !== '--no-prune' || registry.length !== 3 ||
+      images[localTag] !== 'sha256:fixture' || fs.existsSync(file('container')) ||
+      process.env.FAIL_CLEANUP === '1') process.exit(8);
+  delete images[localTag];
+  saveTags(images);
+  fs.rmSync(file('image'));
+}
 if (a[0] === 'run') { if (!fs.existsSync(file('image'))) process.exit(2); fs.writeFileSync(file('container'), a.at(-1)); console.log('fixture-container'); }
 if (a[0] === 'inspect') { if (!fs.existsSync(file('container'))) process.exit(2); const health = process.env.FIXTURE_HEALTH || 'healthy'; if (health === 'healthy') fs.writeFileSync(file('healthy-image'), fs.readFileSync(file('container'))); console.log(health); }
 if (a[0] === 'exec') { if (!fs.existsSync(file('container')) || process.env.FAIL_SMOKE === '1') process.exit(2); fs.writeFileSync(file('smoked-image'), fs.readFileSync(file('container'))); }
-if (a[0] === 'login') { if (fs.readFileSync(0, 'utf8').trim() !== 'test-token') process.exit(2); fs.writeFileSync(file('login'), 'authenticated'); }
-if (a[0] === 'tag') { const tags = fs.existsSync(file('tags.json')) ? JSON.parse(fs.readFileSync(file('tags.json'))) : {}; tags[a[2]] = a[1]; fs.writeFileSync(file('tags.json'), JSON.stringify(tags)); }
-if (a[0] === 'push') { const tags = registry(), images = JSON.parse(fs.readFileSync(file('tags.json'))); if (!fs.existsSync(file('login')) || images[a[1]] !== fs.readFileSync(file('smoked-image'), 'utf8')) process.exit(2); if (process.env.FAIL_PUSH === '1' && tags.length) process.exit(9); tags.push(a[1]); fs.writeFileSync(file('registry.json'), JSON.stringify(tags)); }
+if (['login', 'push', 'tag', 'prune', 'rmi', 'volume', 'system'].includes(a[0])) process.exit(11);
 if (a[0] === 'rm') fs.rmSync(file('container'));
 `
   );
-  await chmod(docker, 0o755);
+  await writeFile(
+    skopeo,
+    `#!/usr/bin/env node
+const fs = require('fs'), path = require('path');
+const a = process.argv.slice(2), dir = process.env.DOCKER_STATE;
+const file = name => path.join(dir, name);
+const flag = name => a[a.indexOf(name)+1];
+if (process.env.GHCR_TOKEN) process.exit(10);
+if (a[0] === '--version') { console.log('skopeo version fixture'); process.exit(0); }
+if (a[0] === 'login') {
+  if (fs.readFileSync(0, 'utf8').trim() !== 'test-token') process.exit(2);
+  fs.writeFileSync(flag('--authfile'), 'authenticated');
+  fs.writeFileSync(file('login'), 'authenticated');
+} else if (a[0] === 'copy') {
+  const images = JSON.parse(fs.readFileSync(file('tags.json')));
+  const id = fs.readFileSync(file('smoked-image'), 'utf8');
+  if (flag('--src-daemon-host') !== 'unix:///fixture.sock' ||
+      fs.readFileSync(flag('--dest-authfile'), 'utf8') !== 'authenticated' ||
+      a.at(-2) !== 'docker-daemon:' + id || !Object.values(images).includes(id)) process.exit(2);
+  const published = fs.existsSync(file('registry.json')) ? JSON.parse(fs.readFileSync(file('registry.json'))) : [];
+  if (process.env.FAIL_PUSH === String(published.length)) process.exit(9);
+  published.push(a.at(-1).slice('docker://'.length));
+  fs.writeFileSync(file('registry.json'), JSON.stringify(published));
+  if (published.length === 3 && process.env.REPLACE_LOCAL === '1') {
+    for (const ref in images) if (images[ref] === id) images[ref] = 'sha256:replacement';
+    fs.writeFileSync(file('tags.json'), JSON.stringify(images));
+  }
+} else process.exit(2);
+`
+  );
+  await Promise.all([chmod(docker, 0o755), chmod(skopeo, 0o755)]);
   const output = path.join(root, "output");
   const run = (args = [], env = {}) =>
     spawnSync(process.execPath, [cli, "--config", config, "--output", output, ...args], {
@@ -140,10 +207,22 @@ if (a[0] === 'rm') fs.rmSync(file('container'));
         PATH: `${bin}:${process.env.PATH}`,
         OMNIROUTE_RELEASE_TEST_CHILD: "1",
         DOCKER_STATE: state,
+        DOCKER_CONTEXT: "",
+        DOCKER_HOST: "",
         ...env,
       },
     });
-  return { root, output, run, state, patches, manifest, config, bin };
+  return {
+    root,
+    output,
+    run,
+    state,
+    patches,
+    manifest,
+    config,
+    bin,
+    unrelatedTags,
+  };
 }
 
 async function contents(file) {
@@ -221,7 +300,12 @@ for (const invalid of [
   { version: 1, patches: {} },
   {
     version: 1,
-    patches: { "change.patch": { regression: [{ name: "r", argv: ["node"] }], related: [] } },
+    patches: {
+      "change.patch": {
+        regression: [{ name: "r", argv: ["node"] }],
+        related: [],
+      },
+    },
   },
   {
     version: 1,
@@ -289,7 +373,10 @@ test(
 
 test("failed HTTP smoke blocks publishing", { skip: nested }, async (t) => {
   const f = await fixture(t);
-  const result = f.run(["--push"], { GHCR_TOKEN: "test-token", FAIL_SMOKE: "1" });
+  const result = f.run(["--push"], {
+    GHCR_TOKEN: "test-token",
+    FAIL_SMOKE: "1",
+  });
   assert.notEqual(result.status, 0);
   assert.equal(await contents(path.join(f.state, "registry.json")), "");
   const metadata = JSON.parse(await readFile(path.join(f.output, "image.json"), "utf8"));
@@ -326,7 +413,10 @@ test(
   { skip: nested },
   async (t) => {
     const f = await fixture(t);
-    const result = f.run(["--push"], { GHCR_TOKEN: "test-token", FIXTURE_HEALTH: "unhealthy" });
+    const result = f.run(["--push"], {
+      GHCR_TOKEN: "test-token",
+      FIXTURE_HEALTH: "unhealthy",
+    });
     assert.notEqual(result.status, 0, result.stdout);
     assert.match(result.stderr, /unhealthy/);
     assert.equal(await contents(path.join(f.state, "container")), "");
@@ -337,18 +427,33 @@ test(
 );
 
 test(
-  "partial push failure retains unpublished metadata and removes container",
+  "failed push retains the run image and records any successfully published tags",
   { skip: nested },
   async (t) => {
-    const f = await fixture(t);
-    const result = f.run(["--push"], { GHCR_TOKEN: "test-token", FAIL_PUSH: "1" });
-    assert.notEqual(result.status, 0, result.stdout);
-    assert.doesNotMatch(result.stdout, /Published:/);
-    assert.doesNotMatch(result.stdout + result.stderr, /test-token/);
-    const published = JSON.parse(await contents(path.join(f.state, "registry.json")));
-    assert.equal(published.length, 1);
-    assert.equal(await contents(path.join(f.state, "container")), "");
-    assert.equal(JSON.parse(await readFile(path.join(f.output, "image.json"))).pushed, false);
+    for (const count of [0, 1]) {
+      await t.test(`failure after ${count} successful pushes`, async (t) => {
+        const f = await fixture(t);
+        const result = f.run(["--push"], {
+          GHCR_TOKEN: "test-token",
+          FAIL_PUSH: String(count),
+        });
+        assert.notEqual(result.status, 0, result.stdout);
+        assert.doesNotMatch(result.stdout, /Published:/);
+        assert.doesNotMatch(result.stdout + result.stderr, /test-token/);
+        const meta = JSON.parse(await readFile(path.join(f.output, "image.json")));
+        assert.equal(meta.pushed, false);
+        assert.deepEqual(meta.pushedTags, meta.tags.slice(0, count));
+        const registry = await contents(path.join(f.state, "registry.json"));
+        assert.deepEqual(registry ? JSON.parse(registry) : [], meta.pushedTags);
+        assert.equal(meta.localImageCleanup, "not-attempted");
+        assert.deepEqual(JSON.parse(await contents(path.join(f.state, "tags.json"))), {
+          ...f.unrelatedTags,
+          [meta.localTag]: meta.imageId,
+        });
+        assert.equal(await contents(path.join(f.state, "container")), "");
+        assert.equal(await contents(path.join(f.output, "registry-auth.json")), "");
+      });
+    }
   }
 );
 
@@ -368,7 +473,7 @@ test(
 );
 
 test(
-  "healthy release publishes every metadata tag and removes its container",
+  "healthy release publishes every metadata tag and removes only its own local image",
   { skip: nested },
   async (t) => {
     const f = await fixture(t);
@@ -393,11 +498,36 @@ test(
       metadata.tags
     );
     assert.equal(await contents(path.join(f.state, "healthy-image")), metadata.imageId);
-    const taggedImages = JSON.parse(await contents(path.join(f.state, "tags.json")));
-    for (const tag of metadata.tags) assert.equal(taggedImages[tag], metadata.imageId);
+    assert.deepEqual(metadata.pushedTags, metadata.tags);
+    assert.match(metadata.localTag, /^omniroute-release-local:[0-9a-f]{32}$/);
+    assert.equal(metadata.localImageCleanup, "removed");
+    assert.equal(await contents(path.join(f.state, "image")), "");
+    assert.deepEqual(JSON.parse(await contents(path.join(f.state, "tags.json"))), f.unrelatedTags);
+    assert.equal(await contents(path.join(f.output, "registry-auth.json")), "");
     assert.equal(await contents(path.join(f.state, "container")), "");
   }
 );
+
+for (const [scenario, env, retained] of [
+  ["Docker refuses removal", { FAIL_CLEANUP: "1" }, "sha256:fixture"],
+  ["local tag changed ownership", { REPLACE_LOCAL: "1" }, "sha256:replacement"],
+]) {
+  test(`publication stays successful when ${scenario}`, { skip: nested }, async (t) => {
+    const f = await fixture(t);
+    const result = f.run(["--push"], { GHCR_TOKEN: "test-token", ...env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Published:/);
+    assert.match(result.stderr, /Published, but could not clean local image/);
+    const meta = JSON.parse(await readFile(path.join(f.output, "image.json")));
+    assert.equal(meta.pushed, true);
+    assert.deepEqual(meta.pushedTags, meta.tags);
+    assert.equal(meta.localImageCleanup, "failed");
+    assert.deepEqual(JSON.parse(await contents(path.join(f.state, "tags.json"))), {
+      ...f.unrelatedTags,
+      [meta.localTag]: retained,
+    });
+  });
+}
 
 for (const [signal, expected] of [
   ["SIGINT", 130],

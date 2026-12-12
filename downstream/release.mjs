@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { prepare } from "./prepare.mjs";
@@ -178,12 +178,36 @@ async function command(
 
 export async function release(options) {
   const config = JSON.parse(await readFile(options.config, "utf8"));
-  const toolCommit = await command("git", ["rev-parse", "HEAD"], { capture: true });
+  const toolCommit = await command("git", ["rev-parse", "HEAD"], {
+    capture: true,
+  });
   const tags = imageTags(config, toolCommit);
   const token = process.env.GHCR_TOKEN;
   const username = process.env.GHCR_USERNAME || config.image.split("/")[1];
   if (options.push && (!token || !username))
     throw new Error("--push requires GHCR_TOKEN and a GHCR username");
+
+  // Public tag names are never written to the local daemon in push mode.
+  const localTag = options.push
+    ? `omniroute-release-local:${randomBytes(16).toString("hex")}`
+    : null;
+  let daemonHost;
+  if (localTag) {
+    try {
+      await command("skopeo", ["--version"], { capture: true });
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      throw new Error("Local --push requires Skopeo on PATH (install the skopeo package)");
+    }
+    daemonHost =
+      (!childEnv.DOCKER_CONTEXT && childEnv.DOCKER_HOST) ||
+      (await command("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], {
+        capture: true,
+      }));
+    if (!daemonHost.startsWith("unix://")) {
+      throw new Error("Local --push requires a Docker context with a Unix socket");
+    }
+  }
 
   // Exclusive creation protects existing files and directories, including symlinks.
   await mkdir(options.output);
@@ -217,6 +241,9 @@ export async function release(options) {
     health: "pending",
     smoke: "pending",
     pushed: false,
+    pushedTags: [],
+    localTag,
+    localImageCleanup: "not-attempted",
   };
   const save = () => writeFile(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`);
   await save();
@@ -268,16 +295,20 @@ export async function release(options) {
   await command(
     "docker",
     buildArgs(
-      { output: source, platform: "linux/amd64", push: false },
+      { output: source, platform: "linux/amd64", push: false, localTag },
       config,
       toolCommit,
       candidate.patches,
       candidate.candidateCommit
     )
   );
-  const imageId = await command("docker", ["image", "inspect", "--format", "{{.Id}}", tags[2]], {
-    capture: true,
-  });
+  const imageId = await command(
+    "docker",
+    ["image", "inspect", "--format", "{{.Id}}", localTag ?? tags[2]],
+    {
+      capture: true,
+    }
+  );
   if (!imageId) throw new Error("Docker returned an empty image ID");
   metadata.imageId = imageId;
   await save();
@@ -322,18 +353,45 @@ export async function release(options) {
     ]);
     metadata.smoke = "passed";
     await save();
-    if (options.push) {
-      console.log("Logging in to GHCR");
-      await command("docker", ["login", "ghcr.io", "--username", username, "--password-stdin"], {
-        input: `${token}\n`,
-      });
-      for (const tag of tags) {
-        await command("docker", ["tag", imageId, tag]);
-        console.log(`Pushing ${tag}`);
-        await command("docker", ["push", tag]);
+    if (localTag) {
+      // Separate auth and temporary files from other invocations and from Docker's login state.
+      const authFile = path.join(options.output, "registry-auth.json");
+      const env = { ...childEnv, TMPDIR: options.output };
+      try {
+        console.log("Logging in to GHCR");
+        await command(
+          "skopeo",
+          ["login", "--authfile", authFile, "--username", username, "--password-stdin", "ghcr.io"],
+          { input: `${token}\n`, env }
+        );
+        for (const tag of tags) {
+          console.log(`Pushing ${tag}`);
+          await command(
+            "skopeo",
+            [
+              "copy",
+              "--src-daemon-host",
+              daemonHost,
+              "--dest-authfile",
+              authFile,
+              `docker-daemon:${imageId}`,
+              `docker://${tag}`,
+            ],
+            { env }
+          );
+          metadata.pushedTags.push(tag);
+          metadata.pushed = metadata.pushedTags.length === tags.length;
+          await save();
+        }
+      } finally {
+        try {
+          await rm(authFile, { force: true });
+        } catch (error) {
+          console.warn(
+            `Could not remove release registry credentials at ${authFile}: ${error.message}`
+          );
+        }
       }
-      metadata.pushed = true;
-      await save();
     }
   } catch (error) {
     if (metadata.health === "pending") metadata.health = "failed";
@@ -347,10 +405,36 @@ export async function release(options) {
       } catch (error) {
         console.error(error.message);
       }
-      await command("docker", ["rm", "-f", container], { cleanup: true });
+      try {
+        await command("docker", ["rm", "-f", container], { cleanup: true });
+      } catch (error) {
+        if (!metadata.pushed) throw error;
+        console.warn(
+          `Published, but could not remove smoke container ${container}: ${error.message}`
+        );
+      }
     }
   }
-  checkInterrupted();
+  if (metadata.pushed) {
+    try {
+      const owner = await command("docker", ["image", "inspect", "--format", "{{.Id}}", localTag], {
+        capture: true,
+        cleanup: true,
+      });
+      if (owner !== imageId)
+        throw new Error("the local tag no longer points to the published image");
+      await command("docker", ["image", "rm", "--no-prune", localTag], {
+        cleanup: true,
+      });
+      metadata.localImageCleanup = "removed";
+    } catch (error) {
+      metadata.localImageCleanup = "failed";
+      console.warn(`Published, but could not clean local image ${localTag}: ${error.message}`);
+    }
+    await save();
+  } else {
+    checkInterrupted();
+  }
   console.log(`${options.push ? "Published" : "Validated"}: ${tags.join(", ")}`);
   console.log(`Metadata: ${metadataPath}`);
   return metadata;

@@ -251,6 +251,7 @@ CI 默认发布 amd64；脚本支持的手动多架构发布是另一条显式�
 包装脚本加载 nvm，优先使用本地已安装的 Node.js 24.15.0；仅在缺失时安装，然后选择该版本（含 npm）。安装或选择失败时停止，不使用 PATH 中的其他 Node。
 容器和 CI 的 Node.js 26 配置不变。还需要足够的构建内存（镜像构建使用 6144 MB 的 Node 堆配置，与上游默认一致）。浏览器、外部服务等
 额外测试前提仅由具体 patch 的验证命令决定，不再默认安装 Chromium 或运行上游全量测试。
+本地推送还需要 Skopeo（例如 Debian／Ubuntu 的 `skopeo` 包），以及通过 Unix socket 连接的 Docker daemon。
 发布账号的 GitHub token 必须有目标 GHCR package 的写权限；不需要 Docker Hub 账号。
 
 在 Bash 中安全读取 token，然后执行完整发布：
@@ -267,10 +268,11 @@ bash downstream/release.sh
 包括源码、`node_modules` 和构建产物；只在临时目录外保留小型 `.log` 与已生成的 `.image.json`。
 控制台打印这些诊断文件的保留位置。SIGKILL 或掉电不能运行退出清理，异常残留需确认无活动任务后手动处理。
 `GHCR_USERNAME` 可省略，默认取配置中镜像仓库的 owner。token 只通过 stdin 交给
-`docker login ghcr.io --password-stdin`，不放入命令参数、元数据或待测试源码的环境。
+`skopeo login --password-stdin`，不放入命令参数、元数据或待测试源码的环境。
+临时登录文件仅用于本次推送，推送结束后移除。
 使用后可执行 `unset GHCR_TOKEN` 清除当前 shell 中的变量。
 
-顺序固定，任一步失败都非零退出，不继续发布：
+顺序固定，验证或推送失败均非零退出，不继续发布：
 
 1. 运行下游工具测试，读取固定官方 SHA 与 `patches/series`。
 2. 在 `<output>/source` 检出该 SHA，按顺序 `git am` 应用补丁；只 prepare 一次。
@@ -280,7 +282,8 @@ bash downstream/release.sh
    **没有 patch 时不安装候选测试依赖，也不运行候选应用测试**。
 5. 从同一候选目录构建一次 `linux/amd64` 镜像并加载到本地 Docker。
 6. 启动该镜像 ID 对应的容器，验证健康状态和最小 HTTP 服务冒烟；失败即停止。
-7. 仅在验证成功后登录 GHCR，推送同一镜像的三个标签；不会重新构建，不发布 `latest`。
+7. 仅在验证成功后登录 GHCR，从本次专用本地镜像推送三个标签；不重新构建，不创建本地发布标签，不发布 `latest`。
+8. 三个标签全部推送成功后移除本次专用本地镜像引用。清理失败只告警，不改变已成功发布的结果。
 
 这是**官方基线 + 补丁范围验证**，不是全项目测试通过的声明。每个补丁必须同时提供
 回归测试和相关模块测试；共享组件、鉴权或迁移变更应显式扩大相关测试集合。
@@ -363,7 +366,9 @@ node downstream/release.mjs --output /tmp/omniroute-validate
 元数据记录官方与候选 SHA、patch 列表、实际测试命令及结果、镜像 ID 与冒烟状态。
 发布中断会终止正在运行的命令及其子进程组；脚本只删除自己启动的冒烟容器，
 不部署、不重启线上服务。只有所有标签都推送成功才声明完整发布成功；
-多标签推送不是原子事务，部分失败时不假装回滚已经上传的标签。
+多标签推送不是原子事务，推送失败或部分成功时保留本次专用镜像供排查；
+元数据记录其 `localTag`、成功推送的 `pushedTags` 和 `localImageCleanup` 状态。
+不会清理历史镜像、其他批次、其他容器、卷或全局构建缓存。不加 `--push` 时仍保留验证镜像。
 此入口只验证和发布 amd64；不能将它当作 arm64 或多架构验证。
 
 ### 在 Paseo 中运行
@@ -378,7 +383,7 @@ node downstream/release.mjs --output /tmp/omniroute-validate
 显式提供的 `GHCR_TOKEN` / `GHCR_USERNAME` 仍优先使用。凭据不写入配置或日志。
 GitHub 登录不等于有 GHCR 写权限；OAuth 登录缺少 scope 时，可执行
 `gh auth refresh --hostname github.com --scopes write:packages` 后重试。目标 package 的访问权限
-及组织 SSO 限制仍需满足。任一步失败即停止，不会跳过失败的测试继续发布。
+及组织 SSO 限制仍需满足。验证失败不会继续发布；发布后的清理告警不影响推送结果。
 
 每次运行自动生成带时间和进程 ID 的独立临时输出路径，避免复用已存在的候选目录。
 启动时会显示工作目录和相邻的 `.log` 文件路径，构建与发布的 stdout/stderr 都写入该日志。

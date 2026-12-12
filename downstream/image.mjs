@@ -13,7 +13,11 @@ The output directory must not already exist; it is retained as the build context
 `;
 
 export function parseArgs(args) {
-  const options = { config: path.join(here, "config.json"), push: false, platform: "linux/amd64" };
+  const options = {
+    config: path.join(here, "config.json"),
+    push: false,
+    platform: "linux/amd64",
+  };
   const seen = new Set();
   for (let index = 0; index < args.length; index++) {
     const flag = args[index];
@@ -61,7 +65,7 @@ export function imageTags(config, toolCommit) {
 }
 
 export function buildArgs(options, config, toolCommit, patches, candidateCommit) {
-  const tags = imageTags(config, toolCommit);
+  const tags = options.localTag ? [options.localTag] : imageTags(config, toolCommit);
   return [
     "buildx",
     "build",
@@ -76,6 +80,10 @@ export function buildArgs(options, config, toolCommit, patches, candidateCommit)
     "--build-arg",
     "OMNIROUTE_BUILD_MEMORY_MB=12288",
     ...tags.flatMap((tag) => ["--tag", tag]),
+    // Separate this image ID from identical builds retained on the same daemon.
+    ...(options.localTag
+      ? ["--label", `io.omniroute.downstream.local-release=${options.localTag}`]
+      : []),
     "--label",
     `org.opencontainers.image.revision=${toolCommit}`,
     "--label",
@@ -120,7 +128,13 @@ function main() {
     { stdio: ["inherit", 2, 2] }
   );
   process.stdout.write(
-    `${JSON.stringify({ ...metadata, toolCommit, tags: imageTags(config, toolCommit), pushed: options.push, platform: options.platform })}\n`
+    `${JSON.stringify({
+      ...metadata,
+      toolCommit,
+      tags: imageTags(config, toolCommit),
+      pushed: options.push,
+      platform: options.platform,
+    })}\n`
   );
 }
 
